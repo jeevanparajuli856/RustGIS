@@ -128,7 +128,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             Err(e) => {
                 job.failed += 1;
                 job.in_a_row += 1;
-                job.error = Some(ui_error(e));
+                job.error = Some(format!("{q}: {}", ui_error(e)));
                 // The same rule as the command's: three refusals before any answer, or five in a row.
                 if job.in_a_row >= 5 || (job.in_a_row >= 3 && job.found.is_empty()) {
                     job.failed += job.queue.len().saturating_sub(job.next);

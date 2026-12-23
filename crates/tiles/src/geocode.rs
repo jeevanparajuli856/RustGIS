@@ -385,7 +385,8 @@ fn encode(s: &str) -> String {
 pub fn search_blocking(g: &Geocoder, query: &str, limit: usize) -> Result<Found, String> {
     g.check_fetch()?;
     g.check_query(query)?;
-    let mut found = g.read(&crate::cache::download_blocking(&g.url(query, limit))?)?;
+    use crate::cache::{BLOCKING_TIMEOUT, MAX_DOWNLOAD, download_blocking_within};
+    let mut found = g.read(&download_blocking_within(&g.url(query, limit), MAX_DOWNLOAD, BLOCKING_TIMEOUT)?)?;
     // Census has no result-limit parameter; honour the command's limit locally too.
     found.limit(limit);
     Ok(found)
