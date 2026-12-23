@@ -1045,8 +1045,8 @@ plus `geocoded`, what the geocoder called the place, and a text field `match_sta
 
 - `matched`: the geocoder returned a usable point for the row's address.
 - `unmatched`: the geocoder returned no place, or the row's address is empty.
-- `failed`: the lookup failed (a timeout, a refusal, or no place with a usable position), so another
-  run may match it.
+- `failed`: the lookup failed (a timeout, a refusal, or no place with a usable position), or the address
+  was not sent: it is too long, or the run stopped after repeated errors.
 
 Rows without a point stay in its table. One notice counts the `unmatched` rows, another the distinct
 addresses that failed; filter

@@ -292,7 +292,7 @@ struct Lookup {
 /// Geocodes each address, waiting between requests as the server asks.
 #[cfg(not(target_arch = "wasm32"))]
 fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
-    use crate::render::rustgis_tiles::geocode::lookup_error;
+    use crate::render::rustgis_tiles::geocode::short_address;
     let mut out = Lookup::default();
     let (mut succeeded, mut in_a_row) = (0usize, 0usize);
     let mut sent = false;
@@ -301,7 +301,7 @@ fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
         // isn't a refusal by the server (which would stop the run).
         if let Err(e) = g.check_query(a) {
             out.failed += 1;
-            out.error = Some(lookup_error(a, &e));
+            out.error = Some(format!("{}: {e}", short_address(a)));
             continue;
         }
         if sent {
@@ -319,7 +319,7 @@ fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
             // A failed request isn't "not found": it is counted apart, and a server that refuses
             // every request (or starts to, as a rate limit does) stops the run.
             Err(e) => {
-                let e = lookup_error(a, &e);
+                let e = format!("{}: {e}", short_address(a));
                 in_a_row += 1;
                 out.failed += 1;
                 if in_a_row >= 3 && succeeded == 0 {

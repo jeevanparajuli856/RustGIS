@@ -380,11 +380,11 @@ fn encode(s: &str) -> String {
     out
 }
 
-/// Why the lookup of `address` failed, naming it (its start, when it is long).
-pub fn lookup_error(address: &str, error: &str) -> String {
+/// An address as a message names it: its start, when it is long.
+pub fn short_address(address: &str) -> String {
     match address.char_indices().nth(80) {
-        Some((end, _)) => format!("{}…: {error}", &address[..end]),
-        None => format!("{address}: {error}"),
+        Some((end, _)) => format!("{}…", &address[..end]),
+        None => address.to_string(),
     }
 }
 
