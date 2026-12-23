@@ -5833,7 +5833,8 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // a new field or expression classed with it.
             let mut classed_with = None;
             // (The default too, so a number chosen before isn't taken for it.)
-            if field_combo_with(app, ui, "Field", cur, &all, "unique", keep) {
+            let kept = keep.map_or_else(|| json!({}), |n| json!({"maxClasses": n}));
+            if field_combo_with(app, ui, "Field", cur, &all, "unique", &kept) {
                 classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
             }
             // Or by an expression's values: blank goes back to the field.
@@ -5868,7 +5869,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // Re-classing keeps the classes asked for, not the fewer some methods found. An
             // imported style can remember more than the pane and engine allow it to create.
             let asked = graduated_pane_class_count(&l.renderer);
-            field_combo(app, ui, "Field", field, &numeric, "graduated");
+            field_combo_with(app, ui, "Field", field, &numeric, "graduated", &graduated_kept(&l.renderer));
             ui.horizontal(|ui| {
                 let input_label = ui.label(tl!("Method"));
                 egui::ComboBox::from_id_salt("sym_method").selected_text(tl!(method.label())).width(180.0).show_ui(ui, |ui| {
@@ -5985,6 +5986,17 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 fn graduated_pane_class_count(renderer: &Renderer) -> usize {
     renderer.classes_asked().clamp(1, 12)
+}
+
+/// The method and class count a Graduated Colors layer keeps when another field is chosen, as
+/// `layer.symbology` parameters. Manual keeps neither: its bounds are the old field's.
+pub(crate) fn graduated_kept(renderer: &Renderer) -> Value {
+    match renderer {
+        Renderer::Graduated { method, .. } if *method != ClassMethod::Manual => {
+            json!({"method": format!("{method:?}"), "classes": graduated_pane_class_count(renderer)})
+        }
+        _ => json!({}),
+    }
 }
 
 /// The Symbology pane's Diagram section (#976): a pie or bar chart of several numeric fields
@@ -6373,20 +6385,12 @@ fn methods_by_name() -> Vec<ClassMethod> {
 }
 
 fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str) {
-    field_combo_with(app, ui, label, cur, fields, kind, None);
+    field_combo_with(app, ui, label, cur, fields, kind, &json!({}));
 }
 
-/// [`field_combo`], classing by a new field into as many Unique Values classes as `max_classes`
-/// (none: the command's default). Whether a new field was applied.
-fn field_combo_with(
-    app: &mut RustGisApp,
-    ui: &mut Ui,
-    label: &str,
-    cur: &str,
-    fields: &[String],
-    kind: &str,
-    max_classes: Option<usize>,
-) -> bool {
+/// [`field_combo`], classing by a new field with the parameters in `kept` too (an object). Whether
+/// a new field was applied.
+fn field_combo_with(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str, kept: &Value) -> bool {
     let mut applied = false;
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!(label));
@@ -6396,10 +6400,9 @@ fn field_combo_with(
             .show_ui(ui, |ui| {
                 for f in fields {
                     if ui.selectable_label(f == cur, f).clicked() {
-                        let mut p = json!({"type": kind, "field": f});
-                        if let (Some(n), Some(o)) = (max_classes, p.as_object_mut()) {
-                            o.insert("maxClasses".into(), json!(n));
-                        }
+                        let mut p = kept.clone();
+                        p["type"] = json!(kind);
+                        p["field"] = json!(f);
                         applied = app.run("layer.symbology", p).is_ok();
                     }
                 }
@@ -14109,6 +14112,42 @@ pub(crate) mod tests {
         h.get_by_label("Equal Interval").click();
         h.run_steps(3);
         assert!(h.state().session.notices_since(mark).is_empty());
+    }
+
+    /// Another Field keeps the Method and Classes chosen, except Manual, whose bounds are the old
+    /// field's.
+    #[test]
+    fn another_graduated_field_keeps_the_method_and_classes() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        for (method, expected) in [("quantile", (ClassMethod::Quantile, 7)), ("manual", (ClassMethod::NaturalBreaks, 5))] {
+            let mut app = RustGisApp::with_sample();
+            let id = layer(&app, "Countries");
+            app.session.active_layer = Some(id);
+            app.run("layer.symbology", json!({"type": "graduated", "field": "pop_est", "method": "quantile", "classes": 7})).unwrap();
+            app.run("layer.symbology", json!({"type": "graduated", "field": "pop_est", "method": method, "classes": 7})).unwrap();
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    symbology(app, ui, &Tokens::light());
+                },
+                app,
+            );
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::ComboBox, "Field").click();
+            h.run_steps(3);
+            h.get_by_label("gdp_md").click();
+            h.run_steps(3);
+            let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+            let Renderer::Graduated { field, method: now, .. } = renderer else { panic!("{renderer:?}") };
+            assert_eq!((field.as_str(), *now, renderer.classes_asked()), ("gdp_md", expected.0, expected.1), "{method}");
+        }
     }
 
     /// The classes' fingerprint is worked out again only when the session's revision moves on,

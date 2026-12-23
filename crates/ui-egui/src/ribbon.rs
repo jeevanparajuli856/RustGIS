@@ -6217,6 +6217,7 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
             Renderer::Proportional { .. } => RendererKind::Proportional,
         };
         let renderer_field = layer.renderer.field().map(str::to_owned);
+        let graduated_kept = crate::panes::graduated_kept(&layer.renderer);
         big_menu(ui, app, renderer_icon(&layer.renderer), "Primary\nSymbology", "Choose how the layer is drawn.", move |ui, app| {
             if choice_row(ui, renderer_kind == RendererKind::Single, tl!("Single Symbol")).clicked() {
                 let _ = app.run("layer.symbology", json!({"type": "single"}));
@@ -6235,7 +6236,10 @@ fn drawing_group(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map:
                 for f in &numeric {
                     let selected = renderer_kind == RendererKind::Graduated && renderer_field.as_deref() == Some(f);
                     if choice_row(ui, selected, f.as_str()).clicked() {
-                        let _ = app.run("layer.symbology", json!({"type": "graduated", "field": f}));
+                        let mut p = graduated_kept.clone();
+                        p["type"] = json!("graduated");
+                        p["field"] = json!(f);
+                        let _ = app.run("layer.symbology", p);
                         ui.close();
                     }
                 }
@@ -7326,6 +7330,24 @@ mod tests {
                 assert_eq!(primary_symbology_choice(app, Some("Unique Values"), "name"), (Role::RadioButton, Some(Toggled::False), 0),);
             }
         }
+    }
+
+    /// Another field under Graduated Colors keeps the method and class count.
+    #[test]
+    fn primary_symbology_keeps_the_graduated_method_and_classes() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Countries"})).unwrap();
+        app.run("layer.symbology", json!({"type": "graduated", "field": "pop_est", "method": "quantile", "classes": 7})).unwrap();
+        let mut h = tab_harness(app, feature_style_groups);
+        h.get_by_label_contains("Primary").click();
+        h.run();
+        h.get_by_label("Graduated Colors").hover();
+        h.run_steps(3);
+        h.get_by_label("gdp_md").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer_by_name("Countries").unwrap().renderer;
+        assert_eq!((renderer.field(), renderer.classes_asked()), (Some("gdp_md"), 7));
+        assert!(matches!(renderer, Renderer::Graduated { method: rustgis_engine::map::ClassMethod::Quantile, .. }), "{renderer:?}");
     }
 
     /// Unique Values by an expression has no current field even though its renderer keeps the
