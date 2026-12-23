@@ -5833,7 +5833,10 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // a new field or expression classed with it.
             let mut classed_with = None;
             // (The default too, so a number chosen before isn't taken for it.)
-            let kept = keep.map_or_else(|| json!({}), |n| json!({"maxClasses": n}));
+            let mut kept = serde_json::Map::new();
+            if let Some(n) = keep {
+                kept.insert("maxClasses".into(), json!(n));
+            }
             if field_combo_with(app, ui, "Field", cur, &all, "unique", &kept) {
                 classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
             }
@@ -5869,39 +5872,34 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // Re-classing keeps the classes asked for, not the fewer some methods found. An
             // imported style can remember more than the pane and engine allow it to create.
             let asked = graduated_pane_class_count(&l.renderer);
-            field_combo_with(app, ui, "Field", field, &numeric, "graduated", &graduated_kept(&l.renderer));
+            let (kept, capped) = graduated_kept(&l.renderer);
+            if field_combo_with(app, ui, "Field", field, &numeric, "graduated", &kept)
+                && let Some((remembered, asked)) = capped
+            {
+                notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+            }
             ui.horizontal(|ui| {
                 let input_label = ui.label(tl!("Method"));
-                egui::ComboBox::from_id_salt("sym_method").selected_text(tl!(method.label())).width(180.0).show_ui(ui, |ui| {
-                    for m in methods_by_name() {
-                        if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
-                            let remembered = l.renderer.classes_asked();
-                            let mut params =
-                                json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
-                            if m != ClassMethod::Manual {
-                                params["classes"] = json!(asked);
-                            }
-                            if app
-                                .run("layer.symbology", params)
-                                .is_ok()
-                                && m != ClassMethod::Manual
-                                && remembered > asked
-                            {
-                                app.session.notify(
-                                    crate::i18n::fmt(
-                                        "{layer}: its style's {remembered} classes were asked for as {asked}, the most Graduated Colors takes",
-                                        &[
-                                            ("layer", &l.name),
-                                            ("remembered", &remembered.to_string()),
-                                            ("asked", &asked.to_string()),
-                                        ],
-                                    ),
-                                    false,
-                                );
+                egui::ComboBox::from_id_salt("sym_method")
+                    .selected_text(tl!(method.label()))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for m in methods_by_name() {
+                            if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
+                                let remembered = l.renderer.classes_asked();
+                                let mut params =
+                                    json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
+                                if m != ClassMethod::Manual {
+                                    params["classes"] = json!(asked);
+                                }
+                                if app.run("layer.symbology", params).is_ok() && m != ClassMethod::Manual {
+                                    notify_graduated_class_count_capped(app, &l.name, remembered, asked);
+                                }
                             }
                         }
-                    }
-                }).response.labelled_by(input_label.id);
+                    })
+                    .response
+                    .labelled_by(input_label.id);
             });
             if *method == ClassMethod::Manual {
                 let (by, ramp) = (field.clone(), ramp.name().to_string());
@@ -5989,13 +5987,33 @@ fn graduated_pane_class_count(renderer: &Renderer) -> usize {
 }
 
 /// The method and class count a Graduated Colors layer keeps when another field is chosen, as
-/// `layer.symbology` parameters. Manual keeps neither: its bounds are the old field's.
-pub(crate) fn graduated_kept(renderer: &Renderer) -> Value {
+/// `layer.symbology` parameters, plus `(remembered, asked)` when an imported style's class count
+/// exceeds the pane's limit. Manual keeps neither: its bounds are the old field's.
+pub(crate) fn graduated_kept(renderer: &Renderer) -> (serde_json::Map<String, Value>, Option<(usize, usize)>) {
     match renderer {
         Renderer::Graduated { method, .. } if *method != ClassMethod::Manual => {
-            json!({"method": format!("{method:?}"), "classes": graduated_pane_class_count(renderer)})
+            let remembered = renderer.classes_asked();
+            let asked = graduated_pane_class_count(renderer);
+            let mut kept = serde_json::Map::new();
+            kept.insert("method".into(), json!(format!("{method:?}")));
+            kept.insert("classes".into(), json!(asked));
+            (kept, (remembered > asked).then_some((remembered, asked)))
         }
-        _ => json!({}),
+        _ => (serde_json::Map::new(), None),
+    }
+}
+
+/// Reports when a Graduated Colors style remembered more classes than the pane and engine allow,
+/// so re-classing asks for the upper bound instead.
+pub(crate) fn notify_graduated_class_count_capped(app: &mut RustGisApp, layer_name: &str, remembered: usize, asked: usize) {
+    if remembered > asked {
+        app.session.notify(
+            crate::i18n::fmt(
+                "{layer}: its style's {remembered} classes were asked for as {asked}, the most Graduated Colors takes",
+                &[("layer", layer_name), ("remembered", &remembered.to_string()), ("asked", &asked.to_string())],
+            ),
+            false,
+        );
     }
 }
 
@@ -6385,12 +6403,20 @@ fn methods_by_name() -> Vec<ClassMethod> {
 }
 
 fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str) {
-    field_combo_with(app, ui, label, cur, fields, kind, &json!({}));
+    field_combo_with(app, ui, label, cur, fields, kind, &serde_json::Map::new());
 }
 
-/// [`field_combo`], classing by a new field with the parameters in `kept` too (an object). Whether
-/// a new field was applied.
-fn field_combo_with(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str, kept: &Value) -> bool {
+/// [`field_combo`], classing by a new field with the extra parameters in `kept` too. Whether a new
+/// field was applied.
+fn field_combo_with(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    label: &str,
+    cur: &str,
+    fields: &[String],
+    kind: &str,
+    kept: &serde_json::Map<String, Value>,
+) -> bool {
     let mut applied = false;
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!(label));
@@ -6401,9 +6427,9 @@ fn field_combo_with(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, f
                 for f in fields {
                     if ui.selectable_label(f == cur, f).clicked() {
                         let mut p = kept.clone();
-                        p["type"] = json!(kind);
-                        p["field"] = json!(f);
-                        applied = app.run("layer.symbology", p).is_ok();
+                        p.insert("type".into(), json!(kind));
+                        p.insert("field".into(), json!(f));
+                        applied = app.run("layer.symbology", Value::Object(p)).is_ok();
                     }
                 }
             })
@@ -14140,6 +14166,7 @@ pub(crate) mod tests {
                 app,
             );
             h.run_steps(3);
+            let mark = h.state().session.notice_mark();
             h.get_by_role_and_label(Role::ComboBox, "Field").click();
             h.run_steps(3);
             h.get_by_label("gdp_md").click();
@@ -14147,7 +14174,42 @@ pub(crate) mod tests {
             let renderer = &h.state().session.map().layer(id).unwrap().renderer;
             let Renderer::Graduated { field, method: now, .. } = renderer else { panic!("{renderer:?}") };
             assert_eq!((field.as_str(), *now, renderer.classes_asked()), ("gdp_md", expected.0, expected.1), "{method}");
+            assert!(h.state().session.notices_since(mark).is_empty(), "{method}");
         }
+
+        // An imported style remembering more than 12 classes caps at 12 and says so when switching field.
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"type": "graduated", "field": "pop_est", "method": "quantile", "classes": 12})).unwrap();
+        let Renderer::Graduated { classes, .. } = &mut app.session.map_mut().layer_mut(id).unwrap().renderer else {
+            panic!("graduated renderer expected");
+        };
+        *classes = 20;
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Field").click();
+        h.run_steps(3);
+        h.get_by_label("gdp_md").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        let Renderer::Graduated { field, method: now, .. } = renderer else { panic!("{renderer:?}") };
+        assert_eq!((field.as_str(), *now, renderer.classes_asked()), ("gdp_md", ClassMethod::Quantile, 12));
+        let notices = h.state().session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "Countries: its style's 20 classes were asked for as 12, the most Graduated Colors takes");
     }
 
     /// The classes' fingerprint is worked out again only when the session's revision moves on,
