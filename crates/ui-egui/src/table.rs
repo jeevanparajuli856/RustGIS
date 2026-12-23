@@ -2277,8 +2277,11 @@ mod tests {
         h.state_mut().session.table_layer = None;
         h.state_mut().session.table_standalone = added["id"].as_u64().and_then(|t| u32::try_from(t).ok());
         h.state_mut().table.filter = "ot".into();
+        h.run_steps(3);
+        // Set after the table is first shown, which clears the layer's sort.
         h.state_mut().table.sort = Some((0, false));
         h.run_steps(3);
+        assert_eq!(rows_left_shown(h.state_mut()), Some(vec![3, 1]), "sorted descending");
         let selected = |h: &Window| crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows.to_vec()).unwrap_or_default();
         ctrl_a(&mut h);
         assert_eq!(selected(&h), [1, 3], "Foxtrot and Hotel");
