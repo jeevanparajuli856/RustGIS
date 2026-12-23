@@ -380,6 +380,14 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// Why the lookup of `address` failed, naming it (its start, when it is long).
+pub fn lookup_error(address: &str, error: &str) -> String {
+    match address.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…: {error}", &address[..end]),
+        None => format!("{address}: {error}"),
+    }
+}
+
 /// Finds places, waiting for the answer (the command line; the app searches off the frame).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn search_blocking(g: &Geocoder, query: &str, limit: usize) -> Result<Found, String> {

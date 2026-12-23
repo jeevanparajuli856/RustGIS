@@ -4,7 +4,7 @@
 use egui::vec2;
 use rustgis_engine::render::rustgis_tiles::{
     cache,
-    geocode::{Geocoder, Kind, Place},
+    geocode::{Geocoder, Kind, Place, lookup_error},
 };
 use serde_json::{Map, Value, json};
 use web_time::Instant;
@@ -128,7 +128,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             Err(e) => {
                 job.failed += 1;
                 job.in_a_row += 1;
-                job.error = Some(format!("{q}: {}", ui_error(e)));
+                job.error = Some(lookup_error(q, &ui_error(e)));
                 // The same rule as the command's: three refusals before any answer, or five in a row.
                 if job.in_a_row >= 5 || (job.in_a_row >= 3 && job.found.is_empty()) {
                     job.failed += job.queue.len().saturating_sub(job.next);
@@ -142,7 +142,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         // An address longer than the server takes isn't sent cut short: it fails.
         if let Err(e) = job.g.check_query(q) {
             job.failed += 1;
-            job.error = Some(e);
+            job.error = Some(lookup_error(q, &e));
             job.next += 1;
             ctx.request_repaint();
             return;

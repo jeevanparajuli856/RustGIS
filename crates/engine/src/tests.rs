@@ -25139,7 +25139,10 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
     assert_eq!((ds.value(0, status).to_string(), ds.value(6, status).to_string()), ("failed".into(), "matched".into()));
     let failed: Vec<_> = s.notices.iter().filter(|n| n.text.contains("couldn't be looked up")).map(|n| n.text.clone()).collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].starts_with("6 addresses") && failed[0].contains("401 characters"), "{failed:?}");
+    assert!(
+        failed[0].starts_with("6 addresses") && failed[0].contains("(ffff") && failed[0].contains("f…: a query of 401 characters"),
+        "{failed:?}"
+    );
     // Only the address that fits was sent.
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
