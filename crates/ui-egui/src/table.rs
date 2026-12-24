@@ -53,8 +53,6 @@ pub struct TableState {
     keys: Vec<egui::Key>,
     /// Whether the next frame scrolls the current cell into view.
     reveal: bool,
-    /// The field being added to the table on screen, until the command lands.
-    adding: Option<(ViewKey, String)>,
     /// A field just added, scrolled to when its table is drawn.
     reveal_field: Option<(ViewKey, String)>,
     /// Each standalone table's selected rows, by table id: the attribute table's own (a layer's
@@ -508,6 +506,7 @@ pub(crate) fn prune_views(app: &mut RustGisApp) {
         app.table.row_order = None;
         app.table.menu = None;
         app.table.current = None;
+        app.table.reveal_field = None;
         app.table.table_selection.clear();
         app.table.opened = app.session.opened;
     }
@@ -810,32 +809,69 @@ fn showing(app: &RustGisApp) -> Option<ViewKey> {
     }
 }
 
-/// Runs `edit.addField`, then scrolls the table on screen to the new column if it is that table's.
-pub(crate) fn add_field(app: &mut RustGisApp, p: Value) -> Result<(), String> {
-    let id = |key: &str| p[key].as_u64().and_then(|id| u32::try_from(id).ok());
-    let view = match id("table") {
-        Some(table) => Some(ViewKey::Table(table)),
-        None => {
-            id("layer").or(app.session.active_layer).and_then(|id| app.session.map().layer(id)).map(|l| ViewKey::Layer(l.instance_id()))
-        }
-    };
-    let name = p["name"].as_str().unwrap_or_default().trim().to_string();
-    app.table.adding = view.filter(|view| Some(*view) == showing(app)).map(|view| (view, name));
-    #[cfg(not(target_arch = "wasm32"))]
-    let ran = crate::readjob::run_then(app, "edit.addField", p, Some(field_added));
-    #[cfg(target_arch = "wasm32")]
-    let ran = {
-        let ran = app.run("edit.addField", p);
-        field_added(app, crate::Landed::Ran(ran.clone()));
-        ran
-    };
-    ran.map(|_| ())
+/// The column reveal carried by one `edit.addField` call until it lands.
+#[derive(Clone)]
+pub(crate) struct RevealField {
+    opened: u64,
+    view: ViewKey,
+    table_instance: Option<u64>,
+    name: String,
 }
 
-fn field_added(app: &mut RustGisApp, result: crate::Landed) {
-    let added = app.table.adding.take();
+/// Resolves the table view and field name targeted by `edit.addField`'s parameters `p`, matching
+/// the engine's `target()` resolution (an explicit non-null `table` by id or name, else `layer` by
+/// id or name, else the active layer).
+fn field_target(app: &RustGisApp, p: &Value) -> Option<RevealField> {
+    let name = p["name"].as_str().unwrap_or_default().trim();
+    if name.is_empty() {
+        return None;
+    }
+    let (view, table_instance) = if p.get("table").is_some_and(|v| !v.is_null()) {
+        if p.get("layer").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let index = app.session.table_index(p).ok()?;
+        let table = app.session.project.tables.get(index)?;
+        (ViewKey::Table(table.id), Some(table.instance_id()))
+    } else {
+        let id = app.session.layer_id(p).ok()?;
+        let layer = app.session.map().layer(id)?;
+        (ViewKey::Layer(layer.instance_id()), None)
+    };
+    Some(RevealField { opened: app.session.opened, view, table_instance, name: name.to_string() })
+}
+
+fn reveal_landed_field(app: &mut RustGisApp, target: RevealField) {
+    if app.session.opened != target.opened || showing(app) != Some(target.view) {
+        return;
+    }
+    if let Some(instance) = target.table_instance
+        && app.session.table_standalone.and_then(|id| app.session.project.table(id)).is_none_or(|t| t.instance_id() != instance)
+    {
+        return;
+    }
+    app.table.reveal_field = Some((target.view, target.name));
+}
+
+/// Runs `edit.addField`, then scrolls the table on screen to the new column if it is that table's.
+pub(crate) fn add_field(app: &mut RustGisApp, mut p: Value) -> Result<(), String> {
+    crate::i18n::logical_params(&mut p);
+    let target = field_target(app, &p);
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.reads_off_frame && !crate::readjob::opening(app) {
+        return crate::readjob::run_add_field(app, p, target).map(|_| ());
+    }
+    app.run("edit.addField", p)?;
+    if let Some(target) = target {
+        reveal_landed_field(app, target);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_field_landed(app: &mut RustGisApp, target: RevealField, result: crate::Landed) {
     if matches!(result, crate::Landed::Ran(Ok(_))) {
-        app.table.reveal_field = added;
+        reveal_landed_field(app, target);
     }
 }
 
@@ -853,6 +889,9 @@ fn begin(app: &mut RustGisApp, ctx: &egui::Context) -> Option<(Vec<egui::Key>, O
     }
     if app.table.renaming.as_ref().is_some_and(|r| Some(r.view) != showing) {
         app.table.renaming = None;
+    }
+    if app.table.reveal_field.as_ref().is_some_and(|(view, _)| Some(*view) != showing) {
+        app.table.reveal_field = None;
     }
     if layer_id.is_none() && app.session.table_standalone.is_none() {
         app.table.stats = None;
@@ -1152,15 +1191,11 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     let reveal = std::mem::take(&mut app.table.reveal)
         .then(|| app.table.current.as_mut().and_then(|c| c.place(&table).zip(c.mark(ds)).map(|(at, (_, field))| (at, field))))
         .flatten();
-    let added = app
-        .table
-        .reveal_field
-        .take_if(|(view, name)| *view == key && ds.field_index(name).is_some())
-        .and_then(|(_, name)| ds.field_index(&name));
+    let added = app.table.reveal_field.take().filter(|(view, _)| *view == key).and_then(|(_, name)| ds.field_index(&name));
     // Sideways, the column's header is scrolled to: it is drawn wherever the rows are, and
     // the rows' own scroll area keeps what is asked inside it.
     let reveal_column = |ui: &Ui, field: Option<usize>| {
-        if reveal.is_some_and(|(_, f)| f == field) || (added.is_some() && added == field) {
+        if reveal.is_some_and(|(_, f)| f == field) || added.is_some_and(|f| field == Some(f)) {
             ui.scroll_to_rect_animation(ui.max_rect(), None, egui::style::ScrollAnimation::none());
         }
     };
@@ -2907,7 +2942,9 @@ mod tests {
         }
     }
 
-    /// A field that is refused, or is added to a layer whose table isn't shown, scrolls nothing.
+    /// A field that is refused, or is added to a layer or table whose view isn't shown, scrolls
+    /// nothing; targets given by name resolve the same way as the engine, and a project change
+    /// clears any pending reveal.
     #[test]
     fn add_field_scrolls_only_to_a_field_added_to_the_table_shown() {
         let (mut app, id) = places();
@@ -2916,13 +2953,90 @@ mod tests {
         let other = app.session.map_mut().add_dataset(Dataset::new("Other", rustgis_engine::data::GeometryType::Point, fields(&["a"])));
         app.session.active_layer = Some(other);
         add_field(&mut app, json!({"name": "added", "type": "text"})).unwrap();
-        assert!(app.table.adding.is_none() && app.table.reveal_field.is_none(), "another layer's");
+        assert!(app.table.reveal_field.is_none(), "another layer's");
         assert!(add_field(&mut app, json!({"layer": other, "name": "added", "type": "text"})).is_err());
         let taken = app.session.map().layer(id).unwrap().dataset.fields[0].name.clone();
         assert!(add_field(&mut app, json!({"layer": id, "name": taken, "type": "text"})).is_err());
-        assert!(app.table.adding.is_none() && app.table.reveal_field.is_none(), "refused");
-        add_field(&mut app, json!({"layer": id, "name": "added", "type": "text"})).unwrap();
-        assert!(app.table.reveal_field.is_some());
+        assert!(app.table.reveal_field.is_none(), "refused");
+        let layer_name = app.session.map().layer(id).unwrap().name.clone();
+        add_field(&mut app, json!({"layer": layer_name, "name": "by_name", "type": "text"})).unwrap();
+        assert_eq!(app.table.reveal_field.as_ref().map(|(_, n)| n.as_str()), Some("by_name"));
+        // Adding to a standalone table named as text while a layer table is shown does not
+        // fall back to the active layer or overwrite the displayed table's pending reveal.
+        let added_table = app.run("layer.addDataText", json!({"fileName": "sites.csv", "text": "a\n1\n"})).unwrap();
+        let table_id = added_table["id"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap();
+        add_field(&mut app, json!({"table": "sites", "name": "notes", "type": "text"})).unwrap();
+        assert_eq!(app.table.reveal_field.as_ref().map(|(_, n)| n.as_str()), Some("by_name"));
+        // Switching to the standalone table and adding by name targets that table.
+        app.session.table_layer = None;
+        app.session.table_standalone = Some(table_id);
+        add_field(&mut app, json!({"table": "sites", "name": "extra", "type": "text"})).unwrap();
+        assert_eq!(app.table.reveal_field, Some((ViewKey::Table(table_id), "extra".into())));
+        // A new project clears any pending reveal.
+        app.run("project.new", json!({})).unwrap();
+        prune_views(&mut app);
+        assert!(app.table.reveal_field.is_none());
+    }
+
+    /// On the desktop read queue, queued Add Field calls carry their own reveal instead of sharing
+    /// one slot, a queued duplicate fails with a notice and does not scroll, and an add that lands
+    /// after the table closes is ignored.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_field_queued_on_desktop_reveals_each_landed_field_and_skips_failures() {
+        let (mut app, id) = places();
+        app.reads_off_frame = true;
+        app.session.table_layer = Some(id);
+        let other = app.session.map_mut().add_dataset(Dataset::new("Other", rustgis_engine::data::GeometryType::Point, fields(&["a"])));
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let view = ViewKey::Layer(app.session.map().layer(id).unwrap().instance_id());
+
+        // Queue an add for another layer first, then an add for the shown layer behind it: the
+        // first completion must not consume or clear the second command's reveal.
+        add_field(&mut app, json!({"layer": other, "name": "other_col", "type": "text"})).unwrap();
+        add_field(&mut app, json!({"layer": id, "name": "shown_col", "type": "text"})).unwrap();
+        assert!(app.table.reveal_field.is_none(), "not revealed before landing");
+        while crate::readjob::land(&mut app) {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.table.reveal_field.take(), Some((view, "shown_col".into())));
+
+        // Queue two adds on the same layer: the second is refused at landing because the first
+        // changed the schema, so the first's reveal is kept and the refusal reports a notice.
+        let before_schema_notices = app.session.notices.len();
+        add_field(&mut app, json!({"layer": id, "name": "first_col", "type": "text"})).unwrap();
+        add_field(&mut app, json!({"layer": id, "name": "second_col", "type": "text"})).unwrap();
+        while crate::readjob::land(&mut app) {
+            std::thread::yield_now();
+        }
+        assert_eq!(app.table.reveal_field.take(), Some((view, "first_col".into())));
+        assert!(
+            app.session.notices[before_schema_notices..].iter().any(|n| n.error && n.text.contains("the layer changed")),
+            "refused second queued add must report a notice: {:?}",
+            &app.session.notices[before_schema_notices..]
+        );
+
+        // A queued duplicate fails asynchronously: surfaces a notice and does not scroll.
+        let before_notices = app.session.notices.len();
+        add_field(&mut app, json!({"layer": id, "name": "first_col", "type": "text"})).unwrap();
+        assert!(app.table.reveal_field.is_none(), "duplicate not revealed before landing");
+        while crate::readjob::land(&mut app) {
+            std::thread::yield_now();
+        }
+        assert!(app.table.reveal_field.is_none(), "failed add must not reveal");
+        assert!(
+            app.session.notices[before_notices..].iter().any(|n| n.text.contains("already exists")),
+            "failed queued add must report a notice: {:?}",
+            &app.session.notices[before_notices..]
+        );
+
+        // An add that lands after the table closes must not leave a stale reveal.
+        add_field(&mut app, json!({"layer": id, "name": "after_close", "type": "text"})).unwrap();
+        app.session.table_layer = None;
+        while crate::readjob::land(&mut app) {
+            std::thread::yield_now();
+        }
+        assert!(app.table.reveal_field.is_none(), "closed table must not store reveal");
     }
 
     /// The table's Delete goes by its layer, whichever is picked in Layers (#5405): a layer read in
