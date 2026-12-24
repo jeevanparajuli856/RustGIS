@@ -317,7 +317,8 @@ impl RowOrder {
         filter: &str,
         selection: Option<&'a [usize]>,
     ) -> Option<&'a [usize]> {
-        let filter = filter.trim().to_lowercase();
+        let fold = rustgis_engine::plugins::TreeNode::fold;
+        let filter = fold(filter.trim());
         if sort.is_none() && filter.is_empty() {
             *cache = None;
             return selection;
@@ -328,8 +329,7 @@ impl RowOrder {
         }) {
             let mut indices = selection.map_or_else(|| (0..ds.features.len()).collect::<Vec<_>>(), <[usize]>::to_vec);
             if !filter.is_empty() {
-                indices
-                    .retain(|r| ds.features.row(*r).is_some_and(|ft| ft.values().any(|v| v.to_string().to_lowercase().contains(&filter))));
+                indices.retain(|r| ds.features.row(*r).is_some_and(|ft| ft.values().any(|v| fold(&v.to_string()).contains(&filter))));
             }
             if let Some((c, asc)) = sort {
                 indices.sort_by(|a, b| {
@@ -2315,6 +2315,16 @@ mod tests {
         h.run_steps(3);
         assert_eq!(selected(&h), [0, 1, 2, 3], "the range runs from Foxtrot, where it started");
         assert_eq!(h.state().session.undo_depth(), depth, "selecting a table's rows is no Undo step");
+    }
+
+    /// Filter rows finds a name with accents typed without them, and one typed with them (#5577).
+    #[test]
+    fn filter_rows_ignores_accents() {
+        let values = ["Ürümqi", "Ōsaka", "Zagreb", "Ñandú"].map(|v| V::Text(v.into()));
+        for (typed, want) in [("urumqi", "Ürümqi"), ("OSAKA", "Ōsaka"), ("ürüm", "Ürümqi"), ("nandu", "Ñandú"), ("zág", "Zagreb")]
+        {
+            assert_eq!(row_order(&values, true, typed, None), shown(&[V::Text(want.into())]), "{typed}");
+        }
     }
 
     /// Ctrl+A takes the rows Filter rows leaves, of a layer or a standalone table, whatever the
