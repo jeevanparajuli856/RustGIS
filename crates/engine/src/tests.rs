@@ -39558,6 +39558,23 @@ fn changing_the_classes_keeps_the_rest_of_the_symbol() {
     }
 }
 
+/// What the classes differ in goes back to the default; what they share stays (#5535).
+#[test]
+fn changing_the_classes_resets_only_what_they_differ_in() {
+    use rustgis_map::{Renderer, symbology::Marker};
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "pop_max"})).unwrap();
+    let mut size = 10.0;
+    s.map_mut().layer_mut(id).unwrap().renderer.map_symbols(|sym| {
+        size += 1.0;
+        (sym.size, sym.marker) = (size, Marker::Square);
+    });
+    s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "classes": 6})).unwrap();
+    let Renderer::Graduated { symbols, .. } = &s.map().layer(id).unwrap().renderer else { panic!("graduated") };
+    assert!(symbols.len() == 6 && symbols.iter().all(|sym| (sym.size, sym.marker) == (7.0, Marker::Square)), "{symbols:?}");
+}
+
 #[test]
 fn graduated_colors_checks_the_automatic_class_count() {
     use rustgis_map::Renderer;

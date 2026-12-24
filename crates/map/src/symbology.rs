@@ -1582,8 +1582,9 @@ impl Renderer {
         }
     }
 
-    /// The symbol a layer's classes are made again from: the first symbol's colour, with the size,
-    /// shape, outline and opacity all its classes share. What they differ in is `default`'s.
+    /// The symbol a layer's classes are made again from: `base_symbol`'s colour, with the size,
+    /// shape, outline width and opacity all its classes share. What they differ in is `default`'s.
+    /// A line's or an area's outline colour follows the fill, as `with_ramp_fill` has it.
     pub fn shared_symbol(&self, default: Symbol, g: GeometryType) -> Symbol {
         fn shared<T: PartialEq>(symbols: &[&Symbol], default: T, of: impl Fn(&Symbol) -> T) -> T {
             match symbols.split_first() {
