@@ -2096,6 +2096,7 @@ impl Project {
             }
         }
         let mut added_fields: Vec<String> = Vec::new();
+        let mut fewer_features: Vec<String> = Vec::new();
         let mut notices: Vec<(ReadPart, ReadNotice)> = layout_notices(&self.name, when, layouts_dropped, &repairs)
             .into_iter()
             .map(|(code, text)| (ReadPart::Layouts, ReadNotice::loss(code, text)))
@@ -2374,7 +2375,14 @@ impl Project {
                         && !(defer_point_clouds && (src.reopens_point_cloud() || src.reconverts_at_open())
                             || defer_databases && crate::connections::defers_database(src))
                     {
-                        match l.open_saved_source(defer_point_clouds) {
+                        let saved = src.saved_count;
+                        let opened = l.open_saved_source(defer_point_clouds);
+                        if let (Ok(_), Some(saved), Some(now)) = (&opened, saved, l.linked_count())
+                            && now < saved
+                        {
+                            fewer_features.push(format!("{}: {now} features, {saved} when the project was saved", l.name));
+                        }
+                        match opened {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
                             Ok(None) => {}
                             Err(e) => {
@@ -2418,12 +2426,12 @@ impl Project {
                 .read_warning("1 tile layer's file could not be opened: {layers}", "{n} tile layers' files could not be opened: {layers}"),
         ];
         notices.extend(failed_reads.into_iter().flatten().map(|notice| (ReadPart::Maps, notice)));
-        // One notice, however many layers gained fields: the first few of them by name.
-        if !added_fields.is_empty() {
-            let more = added_fields.len().saturating_sub(5);
-            added_fields.truncate(5);
+        // One notice, however many layers gained fields or lost features: the first few of them by name.
+        for mut layers in [added_fields, fewer_features].into_iter().filter(|layers| !layers.is_empty()) {
+            let more = layers.len().saturating_sub(5);
+            layers.truncate(5);
             let more = if more > 0 { format!("; and {more} more layer(s)") } else { String::new() };
-            notices.push((ReadPart::Maps, format!("{}{more}", added_fields.join("; ")).into()));
+            notices.push((ReadPart::Maps, format!("{}{more}", layers.join("; ")).into()));
         }
         notices.extend(done.notices(&self.name, when));
         notices
@@ -2512,6 +2520,12 @@ impl Project {
         write: impl FnOnce(&Project) -> Result<(R, (usize, u64)), String>,
     ) -> Result<(R, crate::durable::Report), String> {
         self.ensure_imports_complete()?;
+        for layer in self.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            let count = layer.linked_count();
+            if let Some(source) = &mut layer.source {
+                source.saved_count = count;
+            }
+        }
         let unrecorded = self.bound_address_losses(false);
         let (made, mut report) = crate::durable::output_remembered_identified(self, dir.and_then(Path::to_str), |p| {
             within_geometry_limit_to("save", || write(p))?

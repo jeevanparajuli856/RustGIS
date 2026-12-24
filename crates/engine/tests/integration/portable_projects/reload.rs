@@ -255,6 +255,51 @@ fn first_point(ds: &Dataset) -> Coord {
     }
 }
 
+/// A linked file with fewer features than before is said on opening the project and on Reload Data (#5509).
+#[test]
+fn a_linked_file_that_lost_features_is_said() {
+    let f = Fixture::new("fewer-features");
+    let path = f.file("pts.geojson");
+    let write = |n: usize| {
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("k", FieldType::Integer)]);
+        for i in 0..n {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64, 48.0))), vec![Value::Int(i as i64)]);
+        }
+        io::write_path(&ds, &path).unwrap();
+    };
+    let said = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.text.contains(" features, ")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    write(5);
+    let mut s = session();
+    let id = add_stream(&mut s, &path, None);
+    let project = f.file("p.rgis");
+    s.run("project.saveAs", &json!({"path": project})).unwrap();
+
+    let open = || {
+        let mut s = session();
+        let mark = s.notice_mark();
+        s.run("project.open", &json!({"path": project})).unwrap();
+        let said = said(&s, mark);
+        (s, said)
+    };
+    assert!(open().1.is_empty(), "the same count is not said");
+    write(4);
+    let (mut s, notices) = open();
+    assert_eq!(notices, ["pts: 4 features, 5 when the project was saved"]);
+
+    write(3);
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    assert_eq!(said(&s, mark), ["pts: 3 features, 4 before the reload"]);
+    write(6);
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+    assert!(said(&s, mark).is_empty(), "more features are not said");
+    s.run("project.save", &json!({})).unwrap();
+    assert!(open().1.is_empty(), "saving keeps the new count");
+}
+
 /// Repair follows the replacement header order and keeps aliases only for unchanged fields.
 #[test]
 fn vector_replacement_keeps_aliases_by_name() {

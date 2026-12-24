@@ -1067,6 +1067,13 @@ impl Layer {
         }
     }
 
+    /// How many features the layer's linked file has, or had when the project was saved while the
+    /// file isn't open.
+    pub fn linked_count(&self) -> Option<u64> {
+        let source = self.source.as_ref().filter(|source| source.linked_file().is_some())?;
+        source.info().map_or(source.saved_count, |info| info.count)
+    }
+
     /// Opens a saved project's source. When `defer_point_clouds` is `true`, native local point
     /// clouds (LAS, LAZ and `.vpc`) reopen off the UI frame even without a saved CRS override;
     /// headless sessions pass `false` so no-CRS clouds open directly. A linked GeoJSON has already

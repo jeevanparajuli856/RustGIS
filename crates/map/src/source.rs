@@ -204,6 +204,9 @@ pub struct SourceLayer {
     /// The original file, kept in the project when there is no path (a browser upload).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::raster::b64")]
     pub embedded: Option<Arc<Vec<u8>>>,
+    /// How many features its linked file had when the project was saved (#5509).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_count: Option<u64>,
     #[serde(skip)]
     handle: Option<Arc<dyn FeatureSource>>,
     /// Runtime metadata from a fresh provenance conversion, including its loader diagnostics.
@@ -1570,6 +1573,7 @@ impl SourceLayer {
             columns: _,
             parquet_crs,
             embedded: _,
+            saved_count: _,
             handle: _,
             conversion_info: _,
             conversion_fallback: _,
@@ -3381,6 +3385,7 @@ impl SourceLayer {
             columns,
             parquet_crs,
             embedded,
+            saved_count: _,
             handle: _,
             conversion_info: _,
             conversion_fallback: _,
@@ -4047,6 +4052,7 @@ impl SourceLayer {
             columns: _,
             parquet_crs: _,
             embedded,
+            saved_count: _,
             handle: _,
             window: _,
             render_lod: _,

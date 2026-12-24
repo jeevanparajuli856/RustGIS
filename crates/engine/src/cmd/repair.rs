@@ -108,6 +108,7 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
         };
         let path = prepared.input.path.clone();
         let table = prepared.input.table.clone();
+        let before = s.map().layer(id).and_then(rustgis_map::Layer::linked_count);
         let result = if prepared.input.id != id || prepared.input.discard != (super::b(p, "discardEdits") == Some(true)) {
             Err("the reload target or discard confirmation changed while reading; retry Reload Data".into())
         } else {
@@ -125,7 +126,17 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
                 layer.map_or("Layer", |l| l.name.as_str())
             )
         })?;
-        s.notify(format!("{}: data reloaded from {path}", s.map().layer(id).map_or("Layer", |l| l.name.as_str())), false);
+        let layer = s.map().layer(id);
+        let name = layer.map_or("Layer", |l| l.name.as_str());
+        let fewer = layer
+            .and_then(rustgis_map::Layer::linked_count)
+            .zip(before)
+            .filter(|(now, before)| now < before)
+            .map(|(now, before)| format!("{name}: {now} features, {before} before the reload"));
+        s.notify(format!("{name}: data reloaded from {path}"), false);
+        if let Some(fewer) = fewer {
+            s.notify(fewer, false);
+        }
         Ok(json!({"layer": id, "path": path, "table": table}))
     }
 }
