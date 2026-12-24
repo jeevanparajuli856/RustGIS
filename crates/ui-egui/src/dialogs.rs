@@ -1130,7 +1130,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
                 close = buttons(app, ui, "Add", |app| {
                     let p = app.dialogs.on_field(&app.session, json!({"name": app.dialogs.a, "type": app.dialogs.b}))?;
-                    app.run("edit.addField", p).map(|_| ())
+                    app.run("edit.addField", p.clone())?;
+                    crate::table::reveal_field(app, &p);
+                    Ok(())
                 });
             }
             "calculateField" => {

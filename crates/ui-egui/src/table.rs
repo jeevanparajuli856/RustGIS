@@ -53,6 +53,8 @@ pub struct TableState {
     keys: Vec<egui::Key>,
     /// Whether the next frame scrolls the current cell into view.
     reveal: bool,
+    /// A field just added to the table on screen, scrolled to once its column is there.
+    reveal_field: Option<(ViewKey, String)>,
     /// Each standalone table's selected rows, by table id: the attribute table's own (a layer's
     /// selection is the layer's), kept for the session and not an Undo step.
     table_selection: HashMap<u32, TableSelection>,
@@ -798,6 +800,19 @@ fn shown(app: &RustGisApp) -> bool {
     app.session.table_layer.is_some() || app.session.table_standalone.is_some()
 }
 
+/// Has the table on screen scroll to the field that `p`, `edit.addField`'s parameters, adds.
+pub(crate) fn reveal_field(app: &mut RustGisApp, p: &Value) {
+    let id = |key: &str| p[key].as_u64().and_then(|id| u32::try_from(id).ok());
+    let view = match id("table") {
+        Some(table) => Some(ViewKey::Table(table)),
+        None => {
+            id("layer").or(app.session.active_layer).and_then(|id| app.session.map().layer(id)).map(|l| ViewKey::Layer(l.instance_id()))
+        }
+    };
+    let name = p["name"].as_str().unwrap_or_default().trim();
+    app.table.reveal_field = view.filter(|_| shown(app)).map(|view| (view, name.to_string()));
+}
+
 /// What each frame of the table does before it is drawn: the cell keys it took, and the layer
 /// shown, or `None` with no table to show.
 fn begin(app: &mut RustGisApp, ctx: &egui::Context) -> Option<(Vec<egui::Key>, Option<u32>)> {
@@ -1114,10 +1129,15 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     let reveal = std::mem::take(&mut app.table.reveal)
         .then(|| app.table.current.as_mut().and_then(|c| c.place(&table).zip(c.mark(ds)).map(|(at, (_, field))| (at, field))))
         .flatten();
+    let added = app
+        .table
+        .reveal_field
+        .take_if(|(view, name)| *view == key && ds.field_index(name).is_some())
+        .and_then(|(_, name)| ds.field_index(&name));
     // Sideways, the column's header is scrolled to: it is drawn wherever the rows are, and
     // the rows' own scroll area keeps what is asked inside it.
     let reveal_column = |ui: &Ui, field: Option<usize>| {
-        if reveal.is_some_and(|(_, f)| f == field) {
+        if reveal.is_some_and(|(_, f)| f == field) || (added.is_some() && added == field) {
             ui.scroll_to_rect_animation(ui.max_rect(), None, egui::style::ScrollAnimation::none());
         }
     };
@@ -2829,6 +2849,38 @@ mod tests {
             key(&mut h, egui::Key::Home);
             key(&mut h, egui::Key::Delete);
             assert_eq!((typed(&h).as_str(), left(&h)), (&refused[1..], 4), "{button}: Delete once refused");
+        }
+    }
+
+    /// Add Field scrolls the table sideways to the new column, a layer's or a standalone table's
+    /// (#5556).
+    #[test]
+    fn add_field_scrolls_to_the_new_column() {
+        let names: Vec<String> = (0..14).map(|c| format!("field{c}")).collect();
+        for standalone in [false, true] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            if standalone {
+                let text = format!("{}\n{}\n", names.join(","), vec!["1"; names.len()].join(","));
+                let added = app.run("layer.addDataText", json!({"fileName": "wide.csv", "text": text})).unwrap();
+                app.session.table_standalone = added["id"].as_u64().and_then(|t| u32::try_from(t).ok());
+            } else {
+                let columns = fields(&names.iter().map(String::as_str).collect::<Vec<_>>());
+                let mut ds = Dataset::new("Wide", rustgis_engine::data::GeometryType::Point, columns);
+                ds.push(None, (0..14).map(|c| V::Int(c)).collect());
+                let id = app.session.map_mut().add_dataset(ds);
+                app.session.table_layer = Some(id);
+                app.run("edit.enable", json!({"on": true})).unwrap();
+            }
+            let mut h = window(app);
+            assert!(h.get_by_label("field13").rect().left() > 1200.0, "wider than the window");
+            h.get_by_label("Add field").click();
+            h.run_steps(3);
+            h.event(egui::Event::Text("visited".into()));
+            h.run_steps(2);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Add").click();
+            h.run_steps(4);
+            let column = h.get_by_label("visited").rect();
+            assert!(column.left() > 0.0 && column.right() <= 1200.0, "standalone {standalone}: {column:?}");
         }
     }
 
