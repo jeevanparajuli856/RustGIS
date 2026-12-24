@@ -821,7 +821,15 @@ pub(crate) fn add_field(app: &mut RustGisApp, p: Value) -> Result<(), String> {
     };
     let name = p["name"].as_str().unwrap_or_default().trim().to_string();
     app.table.adding = view.filter(|view| Some(*view) == showing(app)).map(|view| (view, name));
-    crate::readjob::run_then(app, "edit.addField", p, Some(field_added)).map(|_| ())
+    #[cfg(not(target_arch = "wasm32"))]
+    let ran = crate::readjob::run_then(app, "edit.addField", p, Some(field_added));
+    #[cfg(target_arch = "wasm32")]
+    let ran = {
+        let ran = app.run("edit.addField", p);
+        field_added(app, crate::Landed::Ran(ran.clone()));
+        ran
+    };
+    ran.map(|_| ())
 }
 
 fn field_added(app: &mut RustGisApp, result: crate::Landed) {
