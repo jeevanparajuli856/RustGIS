@@ -302,6 +302,8 @@ struct RowOrder {
     source: Weak<rustgis_engine::data::Table>,
     sort: Option<(usize, bool)>,
     filter: String,
+    /// Whether `filter` was accent-folded (false when the raw filter held only combining marks).
+    folded: bool,
     /// Selection participates only in the selected-only view.
     selection: Option<Vec<usize>>,
     indices: Vec<usize>,
@@ -318,18 +320,35 @@ impl RowOrder {
         selection: Option<&'a [usize]>,
     ) -> Option<&'a [usize]> {
         let fold = rustgis_engine::plugins::TreeNode::fold;
-        let filter = fold(filter.trim());
+        let trimmed = filter.trim();
+        let (filter, folded) = if trimmed.is_empty() {
+            (String::new(), true)
+        } else {
+            let f = fold(trimmed);
+            if f.is_empty() { (trimmed.to_lowercase(), false) } else { (f, true) }
+        };
         if sort.is_none() && filter.is_empty() {
             *cache = None;
             return selection;
         }
         let source = ds.features.allocation_key();
         if cache.as_ref().is_none_or(|order| {
-            !order.source.ptr_eq(&source) || order.sort != sort || order.filter != filter || order.selection.as_deref() != selection
+            !order.source.ptr_eq(&source)
+                || order.sort != sort
+                || order.filter != filter
+                || order.folded != folded
+                || order.selection.as_deref() != selection
         }) {
             let mut indices = selection.map_or_else(|| (0..ds.features.len()).collect::<Vec<_>>(), <[usize]>::to_vec);
             if !filter.is_empty() {
-                indices.retain(|r| ds.features.row(*r).is_some_and(|ft| ft.values().any(|v| fold(&v.to_string()).contains(&filter))));
+                indices.retain(|r| {
+                    ds.features.row(*r).is_some_and(|ft| {
+                        ft.values().any(|v| {
+                            let s = v.to_string();
+                            if folded { fold(&s) } else { s.to_lowercase() }.contains(&filter)
+                        })
+                    })
+                });
             }
             if let Some((c, asc)) = sort {
                 indices.sort_by(|a, b| {
@@ -338,7 +357,7 @@ impl RowOrder {
                     if asc { o } else { o.reverse() }
                 });
             }
-            *cache = Some(Self { source, sort, filter, selection: selection.map(<[usize]>::to_vec), indices });
+            *cache = Some(Self { source, sort, filter, folded, selection: selection.map(<[usize]>::to_vec), indices });
         }
         cache.as_ref().map(|order| order.indices.as_slice())
     }
@@ -2317,12 +2336,22 @@ mod tests {
         assert_eq!(h.state().session.undo_depth(), depth, "selecting a table's rows is no Undo step");
     }
 
-    /// Filter rows finds a name with accents typed without them, and one typed with them (#5577).
+    /// Filter rows finds a name with accents typed without them, and one typed with them (#5577),
+    /// while keeping Hangul syllables, Japanese voiced marks and mark-only queries distinct.
     #[test]
     fn filter_rows_ignores_accents() {
-        let values = ["Ürümqi", "Ōsaka", "Zagreb", "Ñandú"].map(|v| V::Text(v.into()));
-        for (typed, want) in [("urumqi", "Ürümqi"), ("OSAKA", "Ōsaka"), ("ürüm", "Ürümqi"), ("nandu", "Ñandú"), ("zág", "Zagreb")]
-        {
+        let values = ["Ürümqi", "Ōsaka", "Zagreb", "Ñandú", "가", "각", "か", "が", "क्त", "का"].map(|v| V::Text(v.into()));
+        for (typed, want) in [
+            ("urumqi", "Ürümqi"),
+            ("OSAKA", "Ōsaka"),
+            ("ürüm", "Ürümqi"),
+            ("u\u{308}rumqi", "Ürümqi"),
+            ("nandu", "Ñandú"),
+            ("zág", "Zagreb"),
+            ("가", "가"),
+            ("か", "か"),
+            ("्", "क्त"),
+        ] {
             assert_eq!(row_order(&values, true, typed, None), shown(&[V::Text(want.into())]), "{typed}");
         }
     }
