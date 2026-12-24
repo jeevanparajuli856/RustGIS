@@ -5691,9 +5691,12 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     }
                     continue;
                 }
-                // Back to the type the layer has: Unique Values was never applied.
+                // Back to the type the layer already has (any kind, not only Graduated): drop the
+                // unapplied Unique Values choice and any failed-switch retry without re-running
+                // layer.symbology.
                 if app.ui.symbology_pending.is_some() && cur_kind == *label {
                     app.ui.symbology_pending = None;
+                    clear_pending_symbology(ui.ctx());
                     continue;
                 }
                 match app.run("layer.symbology", json!({"type": code})) {
@@ -13921,6 +13924,32 @@ pub(crate) mod tests {
         h.run_steps(3);
         assert!(h.state().ui.symbology_pending.is_none());
         assert_eq!(h.state().session.map().layer(id).unwrap().renderer, before);
+    }
+
+    /// Returning to the layer's current type while Unique Values is pending also clears any
+    /// failed-switch retry error and field picker, leaving the renderer and undo stack unchanged.
+    #[test]
+    fn returning_to_applied_type_clears_failed_switch_retry() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = symbology_retry_harness();
+        let id = layer(h.state(), "retry");
+        let before = h.state().session.map().layer(id).unwrap().renderer.clone();
+        let undo = h.state().session.undo_depth();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Unique Values").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Graduated Colors").click();
+        h.run_steps(3);
+        assert!(pending_symbology(h.state(), &h.ctx).is_some());
+        assert!(h.query_all_by_label("'a_empty' has no numeric values").next().is_some());
+        assert!(h.query_all_by_label("Choose a field to apply this renderer:").next().is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Single Symbol").click();
+        h.run_steps(3);
+        assert!(h.state().ui.symbology_pending.is_none());
+        assert!(pending_symbology(h.state(), &h.ctx).is_none());
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer, before);
+        assert_eq!(h.state().session.undo_depth(), undo);
+        assert!(h.query_all_by_label("Choose a field to apply this renderer:").next().is_none());
     }
 
     /// A size field with no usable automatic range still exposes bounds and can be applied,
