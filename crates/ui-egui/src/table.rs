@@ -53,7 +53,9 @@ pub struct TableState {
     keys: Vec<egui::Key>,
     /// Whether the next frame scrolls the current cell into view.
     reveal: bool,
-    /// A field just added to the table on screen, scrolled to once its column is there.
+    /// The field being added to the table on screen, until the command lands.
+    adding: Option<(ViewKey, String)>,
+    /// A field just added, scrolled to when its table is drawn.
     reveal_field: Option<(ViewKey, String)>,
     /// Each standalone table's selected rows, by table id: the attribute table's own (a layer's
     /// selection is the layer's), kept for the session and not an Undo step.
@@ -800,8 +802,16 @@ fn shown(app: &RustGisApp) -> bool {
     app.session.table_layer.is_some() || app.session.table_standalone.is_some()
 }
 
-/// Has the table on screen scroll to the field that `p`, `edit.addField`'s parameters, adds.
-pub(crate) fn reveal_field(app: &mut RustGisApp, p: &Value) {
+/// The layer or standalone table on screen.
+fn showing(app: &RustGisApp) -> Option<ViewKey> {
+    match app.session.table_layer.and_then(|id| app.session.map().layer(id)) {
+        Some(l) => Some(ViewKey::Layer(l.instance_id())),
+        None => app.session.table_standalone.map(ViewKey::Table),
+    }
+}
+
+/// Runs `edit.addField`, then scrolls the table on screen to the new column if it is that table's.
+pub(crate) fn add_field(app: &mut RustGisApp, p: Value) -> Result<(), String> {
     let id = |key: &str| p[key].as_u64().and_then(|id| u32::try_from(id).ok());
     let view = match id("table") {
         Some(table) => Some(ViewKey::Table(table)),
@@ -809,8 +819,16 @@ pub(crate) fn reveal_field(app: &mut RustGisApp, p: &Value) {
             id("layer").or(app.session.active_layer).and_then(|id| app.session.map().layer(id)).map(|l| ViewKey::Layer(l.instance_id()))
         }
     };
-    let name = p["name"].as_str().unwrap_or_default().trim();
-    app.table.reveal_field = view.filter(|_| shown(app)).map(|view| (view, name.to_string()));
+    let name = p["name"].as_str().unwrap_or_default().trim().to_string();
+    app.table.adding = view.filter(|view| Some(*view) == showing(app)).map(|view| (view, name));
+    crate::readjob::run_then(app, "edit.addField", p, Some(field_added)).map(|_| ())
+}
+
+fn field_added(app: &mut RustGisApp, result: crate::Landed) {
+    let added = app.table.adding.take();
+    if matches!(result, crate::Landed::Ran(Ok(_))) {
+        app.table.reveal_field = added;
+    }
 }
 
 /// What each frame of the table does before it is drawn: the cell keys it took, and the layer
@@ -821,10 +839,7 @@ fn begin(app: &mut RustGisApp, ctx: &egui::Context) -> Option<(Vec<egui::Key>, O
     let layer_id = app.session.table_layer;
     // An edit is the layer's or table's it was opened on: the view closed (however) or showing
     // another, it is dropped rather than written later to whatever row has its place.
-    let showing = match layer_id.and_then(|id| app.session.map().layer(id)) {
-        Some(l) => Some(ViewKey::Layer(l.instance_id())),
-        None => app.session.table_standalone.map(ViewKey::Table),
-    };
+    let showing = showing(app);
     if app.table.editing.as_ref().is_some_and(|e| Some(e.view) != showing) {
         app.table.editing = None;
     }
@@ -2866,7 +2881,7 @@ mod tests {
             } else {
                 let columns = fields(&names.iter().map(String::as_str).collect::<Vec<_>>());
                 let mut ds = Dataset::new("Wide", rustgis_engine::data::GeometryType::Point, columns);
-                ds.push(None, (0..14).map(|c| V::Int(c)).collect());
+                ds.push(None, (0..14).map(V::Int).collect());
                 let id = app.session.map_mut().add_dataset(ds);
                 app.session.table_layer = Some(id);
                 app.run("edit.enable", json!({"on": true})).unwrap();
@@ -2882,6 +2897,24 @@ mod tests {
             let column = h.get_by_label("visited").rect();
             assert!(column.left() > 0.0 && column.right() <= 1200.0, "standalone {standalone}: {column:?}");
         }
+    }
+
+    /// A field that is refused, or is added to a layer whose table isn't shown, scrolls nothing.
+    #[test]
+    fn add_field_scrolls_only_to_a_field_added_to_the_table_shown() {
+        let (mut app, id) = places();
+        app.session.table_layer = Some(id);
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let other = app.session.map_mut().add_dataset(Dataset::new("Other", rustgis_engine::data::GeometryType::Point, fields(&["a"])));
+        app.session.active_layer = Some(other);
+        add_field(&mut app, json!({"name": "added", "type": "text"})).unwrap();
+        assert!(app.table.adding.is_none() && app.table.reveal_field.is_none(), "another layer's");
+        assert!(add_field(&mut app, json!({"layer": other, "name": "added", "type": "text"})).is_err());
+        let taken = app.session.map().layer(id).unwrap().dataset.fields[0].name.clone();
+        assert!(add_field(&mut app, json!({"layer": id, "name": taken, "type": "text"})).is_err());
+        assert!(app.table.adding.is_none() && app.table.reveal_field.is_none(), "refused");
+        add_field(&mut app, json!({"layer": id, "name": "added", "type": "text"})).unwrap();
+        assert!(app.table.reveal_field.is_some());
     }
 
     /// The table's Delete goes by its layer, whichever is picked in Layers (#5405): a layer read in
