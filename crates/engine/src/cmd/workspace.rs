@@ -1471,8 +1471,8 @@ fn sync_area_counting(
                             // map's own, changed there since.
                             let writes_shape = base.get(&fid).is_none_or(|b| !same_shape(*b, f))
                                 && sl.dataset.features.row(r).is_some_and(|x| !same_shape(x, f));
-                            // Likewise a value: only one changed offline is written, given with
-                            // whether the map changed it too.
+                            // Likewise for values: only those changed offline are written, each with
+                            // whether the map changed it too (which makes it a conflict).
                             let given = base.get(&fid);
                             let writes: Vec<(usize, usize, bool)> = to_source
                                 .iter()
@@ -1505,8 +1505,8 @@ fn sync_area_counting(
                             for &(i, j, _) in &writes {
                                 sl.dataset.features.set_value(r, j, f.value(i).to_value());
                             }
-                            // What the area changed may already be so on the map, and only the rest
-                            // of the feature another.
+                            // Counted only when the sync changes the map: a value or shape it already
+                            // has isn't written.
                             if writes_shape || !writes.is_empty() {
                                 written.insert(fid);
                                 updated += 1;
