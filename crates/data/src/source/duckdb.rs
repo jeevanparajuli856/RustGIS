@@ -1333,6 +1333,19 @@ pub fn tables_of(database: &Database) -> Result<Vec<Table>> {
     tables_in(&dir, database)
 }
 
+/// How many tables (and views) of a database file have no geometry column.
+pub fn non_spatial_count(database: &Path) -> Result<usize> {
+    let dir = cache_dir().ok_or_else(|| DataError::Format("no cache folder for DuckDB results".into()))?;
+    non_spatial_count_in(&dir, &Database::File(database.to_path_buf()))
+}
+
+fn non_spatial_count_in(dir: &Path, database: &Database) -> Result<usize> {
+    let select = "SELECT count(*) AS n FROM (SELECT 1 FROM duckdb_columns() WHERE database_name = 'src' GROUP BY schema_name, table_name \
+        HAVING NOT bool_or(starts_with(data_type, 'GEOMETRY')))";
+    let rows = fetch(dir, &prelude(dir, Some(database), true)?, Some(database), select, LIST_TIMEOUT)?;
+    Ok(rows.get(0).and_then(|r| r.get("n")?.as_u64()).unwrap_or(0) as usize)
+}
+
 fn tables_in(dir: &Path, database: &Database) -> Result<Vec<Table>> {
     if !available() {
         return Err(missing());
@@ -2100,6 +2113,7 @@ mod tests {
         assert!(st.success());
         let tables = tables_in(&cache, &Database::File(db.clone())).unwrap();
         assert_eq!(tables.iter().map(Table::label).collect::<Vec<_>>(), vec!["leak", "pts", "s2.polys"]);
+        assert_eq!(non_spatial_count_in(&cache, &Database::File(db.clone())).unwrap(), 1);
         // A view reaching outside the database is refused: tables are read confined to the cache.
         assert!(convert_table_in(&cache, &db, &tables[0], None).is_err());
         let tables = &tables[1..];

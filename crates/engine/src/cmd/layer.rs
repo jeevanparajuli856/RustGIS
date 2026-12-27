@@ -7696,6 +7696,8 @@ pub(crate) struct ConvertedFile {
     pub(crate) stamp: Option<FileStamp>,
     pub(crate) total: usize,
     pub(crate) skipped: Vec<String>,
+    /// Tables and views without a geometry column, when the whole file is added.
+    pub(crate) non_spatial: usize,
     pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
 }
 
@@ -7859,6 +7861,10 @@ fn convert_file_tables(
     if tables.is_empty() {
         return Err(format!("{path}: no tables with a geometry column"));
     }
+    let non_spatial = match db {
+        duckdb::Database::File(file) if wanted.is_none() => duckdb::non_spatial_count(file).map_err(err)?,
+        _ => 0,
+    };
     // Tables past the cap, said in the result as well as in a notice (as for a GeoPackage).
     let total = tables.len();
     let mut tables = tables;
@@ -7875,7 +7881,7 @@ fn convert_file_tables(
         }
         converted.push((t, out));
     }
-    Ok(ConvertedFile { stamp, total, skipped, converted })
+    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -7886,7 +7892,7 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { stamp, total, skipped, converted } = c;
+    let ConvertedFile { stamp, total, skipped, non_spatial, converted } = c;
     if stamp.is_some() && stamp != duckdb_stamp(db) {
         return Err(format!("{path} changed while its tables were converted: add it again"));
     }
@@ -7922,6 +7928,9 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     // Said once the tables are in: a failure above is the error instead.
     if empty > 0 {
         s.notify(format!("{path}: {empty} empty tables were left out"), false);
+    }
+    if non_spatial > 0 {
+        s.notify(format!("{path}: {non_spatial} table(s) or view(s) not added: no geometry column"), false);
     }
     if !skipped.is_empty() {
         s.notify(

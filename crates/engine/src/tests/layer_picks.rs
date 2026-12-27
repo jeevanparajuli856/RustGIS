@@ -347,6 +347,36 @@ fn several_tables_of_a_duckdb_database_are_one_undo_step() {
     }
 }
 
+/// Tables and views without a geometry column are counted in a notice, unless one layer is asked for.
+#[test]
+fn the_non_spatial_tables_of_a_duckdb_database_are_said() {
+    if !rustgis_data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    let dir = dir("duckdb-non-spatial");
+    let program = rustgis_data::source::duckdb::program().unwrap();
+    let notices = |sql: &str, p: Value| {
+        let path = dir.0.join(format!("{}.duckdb", sql.len()));
+        assert!(std::process::Command::new(&program).arg(&path).args(["-c", sql]).status().unwrap().success());
+        let mut p = p;
+        p["path"] = json!(path);
+        let mut s = session();
+        let mark = s.notice_mark();
+        s.run("layer.addData", &p).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("no geometry column")).collect::<Vec<_>>()
+    };
+    let spatial = "INSTALL spatial; LOAD spatial; CREATE TABLE sites AS SELECT 1 AS id, ST_Point(-90, 35) AS geom;";
+    let mixed = format!(
+        "{spatial} CREATE TABLE inspections AS SELECT 1 AS site_id, 'ok' AS result; CREATE VIEW latest AS SELECT * FROM inspections;"
+    );
+    let said = notices(&mixed, json!({}));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].ends_with(": 2 table(s) or view(s) not added: no geometry column"), "{said:?}");
+    assert!(notices(spatial, json!({})).is_empty());
+    std::fs::remove_file(dir.0.join(format!("{}.duckdb", mixed.len()))).unwrap();
+    assert!(notices(&mixed, json!({"layer": "sites"})).is_empty());
+}
+
 #[test]
 fn several_geometry_columns_of_a_geoparquet_are_one_undo_step() {
     let dir = dir("picks-parquet");
