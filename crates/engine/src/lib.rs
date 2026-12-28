@@ -1995,6 +1995,18 @@ fn fresh_source_ids(
     Ok(())
 }
 
+/// Keeps new features of layers loaded for source editing above every key they loaded. A step of a
+/// script needs it before it runs: [`fresh_source_ids`] sees only the rows from before the script
+/// and after it, where a key deleted by one step and handed out by another looks kept.
+fn keep_source_keys(project: &mut Project) {
+    for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+        let keys = [l.postgis.as_ref().map(|p| &p.versions), l.gpkg.as_ref().map(|g| &g.versions)];
+        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_key()).max() {
+            l.dataset.features.keep_ids_above(key);
+        }
+    }
+}
+
 /// A lock names each label by its feature's id, and [`rustgis_data::Dataset::push`] hands the
 /// largest id out again once its feature is deleted: the new feature would take the lock's place
 /// without having been placed (#1135). Saved moved-label positions have the same identity rule.
@@ -3748,6 +3760,9 @@ impl Session {
         let outer = std::mem::take(&mut self.request_only);
         // Once the account holds an edit, nothing a step does changes it: no need to measure.
         let before = (!self.shared_steps.edited).then(|| self.restored());
+        if spec.mutates {
+            keep_source_keys(&mut self.project);
+        }
         let step = |s: &mut Session| if spec.atomic { s.savepoint(spec.label, run) } else { run(s) };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self)));
         let unchanged = std::mem::replace(&mut self.request_only, outer);

@@ -40497,6 +40497,34 @@ fn geopackage_template_drops_edit_binding() {
     assert_eq!(rows(), before, "saving a feature-less template must not delete or modify its original source");
 }
 
+/// A row added after the last one is deleted takes a key of its own, in one script as in separate
+/// commands: with the deleted row's, saving would write over that row.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_gives_a_new_row_no_key_it_deleted() {
+    let delete = "select.rows {\"layer\": \"R\", \"rows\": [ROW]}\nedit.delete {\"layer\": \"R\"}\n";
+    let add = "edit.addFeature {\"layer\": \"R\", \"geometry\": {\"type\": \"Point\", \"coordinates\": [9, 0]}, \"attributes\": {\"name\": \"new\"}}\n";
+    let back = "project.checkpoint {\"name\": \"a\"}\nDELETEproject.restore {\"name\": \"a\"}\n";
+    for script in [format!("{delete}{add}"), format!("{}{delete}{add}", back.replace("DELETE", delete))] {
+        let fixture = GpkgRegressionFixture::new("script-key");
+        let db = rusqlite::Connection::open(fixture.path()).unwrap();
+        let keys = || {
+            let mut q = db.prepare("SELECT fid, name FROM roads ORDER BY fid").unwrap();
+            q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let before = keys();
+        let last = before.last().unwrap().0;
+        let mut s = fixture.session();
+        s.run("script.run", &json!({"script": script.replace("ROW", &(before.len() - 1).to_string())})).unwrap();
+        let pending = s.run("gpkg.pendingEdits", &json!({"layer": "R"})).unwrap();
+        assert_eq!((&pending["inserts"], &pending["updates"], &pending["deletes"]), (&json!(1), &json!(0), &json!(1)), "{script}");
+        s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+        let mut want = before[..before.len() - 1].to_vec();
+        want.push((last + 1, "new".into()));
+        assert_eq!(keys(), want, "{script}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn geopackage_stale_project_insert_replay_is_refused() {

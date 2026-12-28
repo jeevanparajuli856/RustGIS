@@ -640,6 +640,11 @@ impl Versions {
         Arc::strong_count(&self.0) > 1
     }
 
+    /// The largest key that isn't negative (a negative key's bits are the largest).
+    pub fn highest_key(&self) -> Option<u64> {
+        self.0.range(..=i64::MAX.unsigned_abs()).next_back().map(|(k, _)| *k)
+    }
+
     /// The keys and rows, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (u64, RowVersion)> + '_ {
         self.0.iter().map(|(k, v)| (*k, *v))
