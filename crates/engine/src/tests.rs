@@ -40525,17 +40525,16 @@ fn a_script_gives_a_new_row_no_key_it_deleted() {
     }
 }
 
-/// The same for a PostGIS layer, whatever its largest key: no key is free after `i64::MAX`, whose
-/// next bits are `i64::MIN`'s.
+/// The same for a PostGIS layer, including keys at the signed 64-bit boundaries (`i64::MIN`,
+/// `i64::MAX`), deleting only the top key, repeated adds, checkpoint restore, and `edit.paste`.
 #[test]
 fn a_script_gives_a_new_postgis_row_no_key_it_deleted() {
     use rustgis_map::source::{PostgisEdit, PostgisOrigin, RowVersion, row_hash};
-    let (min, max) = (i64::MIN.cast_unsigned(), i64::MAX.unsigned_abs());
-    for (keys, new) in [([1, 2], 3), ([1, max], 2), ([max - 1, max], 1), ([min, max], 1)] {
+    let setup = |keys: &[u64]| {
         let mut s = world();
         let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
-        layer.dataset.features.truncate_rows(2);
-        for (row, key) in keys.into_iter().enumerate() {
+        layer.dataset.features.truncate_rows(keys.len());
+        for (row, &key) in keys.iter().enumerate() {
             layer.dataset.features.set_id(row, key);
         }
         layer.postgis = Some(PostgisEdit {
@@ -40552,14 +40551,63 @@ fn a_script_gives_a_new_postgis_row_no_key_it_deleted() {
             limit: 0,
             versions: layer.dataset.features.rows().map(|f| (f.id(), RowVersion { version: 1, hash: row_hash(f) })).collect(),
         });
-        let script = "select.rows {\"layer\": \"Cities\", \"rows\": [0, 1]}\nedit.delete {\"layer\": \"Cities\"}\n\
-                      edit.addFeature {\"layer\": \"Cities\", \"geometry\": {\"type\": \"Point\", \"coordinates\": [9, 0]}}";
+        s
+    };
+    let (min, max) = (i64::MIN.cast_unsigned(), i64::MAX.unsigned_abs());
+    let add = "edit.addFeature {\"layer\": \"Cities\", \"geometry\": {\"type\": \"Point\", \"coordinates\": [9, 0]}}\n";
+
+    // Deleting all rows and adding one never reuses a loaded key.
+    for (keys, new) in [([1, 2], 3), ([1, max], 2), ([max - 1, max], 1), ([min, max], 1)] {
+        let mut s = setup(&keys);
+        let script = format!("select.rows {{\"layer\": \"Cities\", \"rows\": [0, 1]}}\nedit.delete {{\"layer\": \"Cities\"}}\n{add}");
         s.run("script.run", &json!({"script": script})).unwrap();
         let layer = s.map().layer_by_name("Cities").unwrap();
         assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [new], "{keys:?}");
         let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
         assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 2), "{keys:?}");
     }
+
+    // Deleting only the top key at `i64::MAX` (with or without a checkpoint restore) or adjacent
+    // negative keys never reuses the deleted key.
+    for (keys, want) in [([max - 1, max], [max - 1, 1]), ([min, min + 1], [min, 1])] {
+        let delete_top = "select.rows {\"layer\": \"Cities\", \"rows\": [1]}\nedit.delete {\"layer\": \"Cities\"}\n";
+        let with_restore =
+            format!("project.checkpoint {{\"name\": \"a\"}}\n{delete_top}project.restore {{\"name\": \"a\"}}\n{delete_top}{add}");
+        for script in [format!("{delete_top}{add}"), with_restore] {
+            let mut s = setup(&keys);
+            s.run("script.run", &json!({"script": script})).unwrap();
+            let layer = s.map().layer_by_name("Cities").unwrap();
+            assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), want, "{keys:?} / {script}");
+            let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+            assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 1), "{keys:?} / {script}");
+        }
+    }
+
+    // Repeated additions near `i64::MAX` and `i64::MIN` never march into another loaded key.
+    for (rows_to_delete, expected_deletes, expected_ids) in [("[0, 1, 2]", 3, vec![1, 2, 3]), ("[1, 2]", 2, vec![max - 2, max - 1, 1, 2])] {
+        let mut s = setup(&[max - 2, max, min]);
+        let script = format!(
+            "select.rows {{\"layer\": \"Cities\", \"rows\": {rows_to_delete}}}\nedit.delete {{\"layer\": \"Cities\"}}\n{add}{add}{add}"
+        );
+        s.run("script.run", &json!({"script": script})).unwrap();
+        let layer = s.map().layer_by_name("Cities").unwrap();
+        assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), expected_ids, "{rows_to_delete}");
+        let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+        assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (3, 0, expected_deletes), "{rows_to_delete}");
+    }
+
+    // Deleting a single `i64::MAX - 1` row still lets `edit.paste` allocate a lower free key.
+    let mut s = setup(&[max - 1]);
+    let point =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[9,0]}}]}"#;
+    let paste = json!({"layer": "Cities", "text": point});
+    let script =
+        format!("select.rows {{\"layer\": \"Cities\", \"rows\": [0]}}\nedit.delete {{\"layer\": \"Cities\"}}\nedit.paste {paste}\n");
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let layer = s.map().layer_by_name("Cities").unwrap();
+    assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [1]);
+    let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+    assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 1));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

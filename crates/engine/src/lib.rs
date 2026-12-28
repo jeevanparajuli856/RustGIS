@@ -1946,15 +1946,15 @@ fn fresh_source_ids(
         let map = ma.instance_id();
         let Some(mb) = before.maps.iter().find(|mb| mb.instance_id() == map) else { continue };
         for la in ma.layers.iter_mut() {
-            let Some(versions) = la.edit_versions() else { continue };
+            let Some(versions) = la.edit_versions().cloned() else { continue };
             let Some(lb) = mb.layers.iter().find(|l| l.id == la.id) else { continue };
-            let same_rows = lb.edit_versions().is_some_and(|b| b.shares(versions));
+            let same_rows = lb.edit_versions().is_some_and(|b| b.shares(&versions));
             if !same_rows || la.dataset.features.shares(&lb.dataset.features) {
                 continue;
             }
             // A layer bound to both sources (a hand-made project) reserves both baselines' keys.
-            let also = la.postgis.as_ref().and(la.gpkg.as_ref()).map(|g| &g.versions);
-            let loaded = |id: u64| versions.get(id).is_some() || also.is_some_and(|v| v.get(id).is_some());
+            let also = la.postgis.as_ref().and(la.gpkg.as_ref()).map(|g| g.versions.clone());
+            let loaded = |id: u64| versions.get(id).is_some() || also.as_ref().is_some_and(|v| v.get(id).is_some());
             let rows = &lb.dataset.features;
             rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len()));
             let mut had = std::collections::HashSet::new();
@@ -1971,23 +1971,57 @@ fn fresh_source_ids(
             if reused.is_empty() {
                 continue;
             }
-            // Past the largest key that isn't negative (a negative key's bits are the largest).
+            // Past the largest non-negative key (a negative key's bits sit above `i64::MAX`),
+            // staying below `i64::MAX` so batch allocators (`free_ids`) keep room when possible;
+            // when no key fits above them, pick unused positive keys above the layer's floor.
+            let floor = la.dataset.features.id_floor();
+            let max_signed = i64::MAX.unsigned_abs();
             let mut next = la
                 .dataset
                 .features
                 .rows()
                 .map(|f| f.id())
                 .chain(versions.iter().map(|(k, _)| k))
-                .chain(also.into_iter().flat_map(|v| v.iter().map(|(k, _)| k)))
+                .chain(also.iter().flat_map(|v| v.iter().map(|(k, _)| k)))
                 .filter(|&k| k.cast_signed() >= 0)
                 .max()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(floor.min(max_signed));
+            let needed = reused.len();
+            let mut live: Option<std::collections::HashSet<u64>> = None;
+            let mut low = floor.saturating_add(1);
             let scope = (map, la.instance_id(), la.replacement_revision());
             for i in reused {
-                next = next.saturating_add(1);
+                let fresh = if next < max_signed - 1 {
+                    next += 1;
+                    next
+                } else {
+                    let live = match &mut live {
+                        Some(set) => set,
+                        None => {
+                            let rows = &la.dataset.features;
+                            rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len().saturating_add(needed)));
+                            let mut set = std::collections::HashSet::new();
+                            set.try_reserve(rows.len().saturating_add(needed))
+                                .map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+                            set.extend(rows.rows().map(|f| f.id()));
+                            live.insert(set)
+                        }
+                    };
+                    while low <= max_signed && (loaded(low) || live.contains(&low)) {
+                        low += 1;
+                    }
+                    if low > max_signed {
+                        return Err(format!("{}: no unused row ids are left", la.name));
+                    }
+                    let id = low;
+                    live.insert(id);
+                    low += 1;
+                    id
+                };
                 if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
-                    constructions.rekey((scope.0, scope.1, scope.2, old), next, la.dataset.features.geometry(i))?;
-                    la.dataset.features.set_id(i, next);
+                    constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
+                    la.dataset.features.set_id(i, fresh);
                 }
             }
         }
@@ -1995,16 +2029,30 @@ fn fresh_source_ids(
     Ok(())
 }
 
-/// Keeps new features of layers loaded for source editing above every key they loaded. A step of a
-/// script needs it before it runs: [`fresh_source_ids`] sees only the rows from before the script
-/// and after it, where a key deleted by one step and handed out by another looks kept.
-fn keep_source_keys(project: &mut Project) {
+/// Floor ceiling that leaves ample room below `i64::MAX` for both single inserts and batch paste
+/// (`free_ids`) without risking wrap into negative keys. Layers with any loaded key above this
+/// (near `i64::MAX`, or negative) reconcile per step via [`fresh_source_ids`] instead.
+const SOURCE_KEY_FLOOR_LIMIT: u64 = i64::MAX.unsigned_abs() / 2;
+
+/// Keeps new features of source-bound layers above every loaded key when all loaded keys lie
+/// within [`SOURCE_KEY_FLOOR_LIMIT`]; returns `true` when any layer has a higher (near-`i64::MAX`
+/// or negative) loaded key and therefore needs per-step [`fresh_source_ids`] reconciliation.
+/// A script step needs this because [`fresh_source_ids`] at the script boundary sees only rows
+/// from before and after the whole script, where a key deleted by one step and reused by another
+/// looks kept.
+fn keep_source_keys(project: &mut Project) -> bool {
+    let mut needs_reconcile = false;
     for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let keys = [l.postgis.as_ref().map(|p| &p.versions), l.gpkg.as_ref().map(|g| &g.versions)];
-        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_key_with_room()).max() {
-            l.dataset.features.keep_ids_above(key);
+        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_raw_key()).max() {
+            if key <= SOURCE_KEY_FLOOR_LIMIT {
+                l.dataset.features.keep_ids_above(key);
+            } else {
+                needs_reconcile = true;
+            }
         }
     }
+    needs_reconcile
 }
 
 /// A lock names each label by its feature's id, and [`rustgis_data::Dataset::push`] hands the
@@ -3760,9 +3808,19 @@ impl Session {
         let outer = std::mem::take(&mut self.request_only);
         // Once the account holds an edit, nothing a step does changes it: no need to measure.
         let before = (!self.shared_steps.edited).then(|| self.restored());
-        if spec.mutates {
-            keep_source_keys(&mut self.project);
-        }
+        let step_before = (spec.mutates && keep_source_keys(&mut self.project)).then(|| self.project.clone());
+        let restores = self.restores;
+        let run = |s: &mut Session| {
+            let res = run(s);
+            if res.is_ok()
+                && !s.request_only
+                && s.restores == restores
+                && let Some(snap) = &step_before
+            {
+                fresh_source_ids(snap, &mut s.project, &[], &mut s.constructions)?;
+            }
+            res
+        };
         let step = |s: &mut Session| if spec.atomic { s.savepoint(spec.label, run) } else { run(s) };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self)));
         let unchanged = std::mem::replace(&mut self.request_only, outer);
