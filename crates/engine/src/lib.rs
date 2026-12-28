@@ -1938,15 +1938,13 @@ pub(crate) fn source_id_set_bytes(rows: usize) -> usize {
 /// changed. They take ids past every key instead. Layers whose rows were loaded or saved again by
 /// the command (their versions replaced) are left alone. Session-only constructions and newly
 /// appended insertion archive records follow the final ID; a full destination cache shard rejects
-/// the command through the usual rollback. Runs synchronously at transaction/step commit without a
-/// Cancel check (like checkpoint restore), copies no rows, and skips unchanged layers in O(1) (and
-/// within-floor layers in O(log n) when `only_high_keys` is set).
+/// the command through the usual rollback. Runs synchronously at transaction commit without a
+/// Cancel check (like checkpoint restore), copies no rows, and skips unchanged layers in O(1).
 fn fresh_source_ids(
     before: &Project,
     after: &mut Project,
     restored: &[(u64, u32, std::collections::HashSet<u64>)],
     constructions: &mut construction::Cache,
-    only_high_keys: bool,
 ) -> Result<(), String> {
     // Each map with its own earlier version, wherever it now is (`map.move`, #2802).
     for ma in after.maps.iter_mut() {
@@ -1956,18 +1954,12 @@ fn fresh_source_ids(
             if la.dataset.features.is_empty() {
                 continue;
             }
-            if only_high_keys && !layer_max_source_key(la).is_some_and(|k| k > SOURCE_KEY_FLOOR_LIMIT) {
-                continue;
-            }
             let Some(versions) = la.edit_versions().cloned() else { continue };
             let Some(lb) = mb.layers.iter().find(|l| l.id == la.id) else { continue };
             let same_rows = lb.edit_versions().is_some_and(|b| b.shares(&versions));
             if !same_rows || la.dataset.features.shares(&lb.dataset.features) {
                 continue;
             }
-            // A layer bound to both sources (a hand-made project) reserves both baselines' keys.
-            let also = la.postgis.as_ref().and(la.gpkg.as_ref()).map(|g| g.versions.clone());
-            let loaded = |id: u64| versions.get(id).is_some() || also.as_ref().is_some_and(|v| v.get(id).is_some());
             let rows = &lb.dataset.features;
             rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len()));
             let mut had = std::collections::HashSet::new();
@@ -1978,96 +1970,122 @@ fn fresh_source_ids(
                 had.try_reserve(ids.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
                 had.extend(ids.iter().copied());
             }
-            // Removing each matched key from `had` ensures a duplicate row that inherited an
-            // already-live loaded key (such as `-1` / `u64::MAX` via `saturating_add`) is also
-            // rekeyed while the original row keeps its key. This relies on original rows coming
-            // before newly added rows in table order (all feature insertion paths append at the
-            // end).
-            let reused: Vec<usize> = (0..la.dataset.features.len())
-                .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.remove(&f.id()) && loaded(f.id())))
-                .collect();
-            if reused.is_empty() {
-                continue;
-            }
-            // Past the largest non-negative key (a negative key's bits sit above `i64::MAX`),
-            // staying below `i64::MAX` so batch allocators (`free_ids`) keep room when possible;
-            // when no key fits above them, pick unused positive keys above the layer's floor.
-            let floor = la.dataset.features.id_floor();
-            let max_signed = i64::MAX.unsigned_abs();
-            let mut next = la
-                .dataset
-                .features
-                .rows()
-                .map(|f| f.id())
-                .chain(versions.iter().map(|(k, _)| k))
-                .chain(also.iter().flat_map(|v| v.iter().map(|(k, _)| k)))
-                .filter(|&k| k.cast_signed() >= 0)
-                .max()
-                .unwrap_or(0)
-                .max(floor.min(max_signed));
-            let needed = reused.len();
-            let mut live: Option<std::collections::HashSet<u64>> = None;
-            let mut low = floor.saturating_add(1);
-            let mut archive_inserts: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
-            if let Some(arch) = la.design.archive.as_deref() {
-                let prev = lb.design.archive.as_deref().unwrap_or(&[]);
-                let start = if arch.len() >= prev.len() && arch.get(..prev.len()) == Some(prev) {
-                    prev.len()
-                } else {
-                    prev.last().and_then(|last| arch.iter().rposition(|e| e == last).map(|pos| pos + 1)).unwrap_or(0)
-                };
-                let added = arch.get(start..).unwrap_or_default();
-                let insert_count = added.iter().filter(|e| e.before.is_none()).count();
-                if insert_count > 0 {
-                    archive_inserts.try_reserve(insert_count).map_err(|e| format!("could not reserve archive IDs: {e}"))?;
-                    for (offset, entry) in added.iter().enumerate() {
-                        if entry.before.is_none() {
-                            archive_inserts.entry(entry.id).or_default().push(start + offset);
-                        }
-                    }
+            let prev_arch = lb.design.archive.as_deref().unwrap_or(&[]);
+            reconcile_layer_source_ids(map, la, versions, had, prev_arch.len(), prev_arch.last(), constructions)?;
+        }
+    }
+    Ok(())
+}
+
+fn archive_new_start(
+    arch: &[rustgis_map::design::ArchiveEntry],
+    prev_len: usize,
+    prev_last: Option<&rustgis_map::design::ArchiveEntry>,
+) -> usize {
+    if prev_len == 0 {
+        return 0;
+    }
+    if arch.len() >= prev_len && arch.get(prev_len - 1) == prev_last {
+        prev_len
+    } else {
+        prev_last.and_then(|last| arch.iter().rposition(|e| e == last).map(|pos| pos + 1)).unwrap_or(0)
+    }
+}
+
+fn reconcile_layer_source_ids(
+    map: u64,
+    la: &mut rustgis_map::Layer,
+    versions: rustgis_map::source::Versions,
+    mut had: std::collections::HashSet<u64>,
+    prev_archive_len: usize,
+    prev_archive_last: Option<&rustgis_map::design::ArchiveEntry>,
+    constructions: &mut construction::Cache,
+) -> Result<(), String> {
+    // A layer bound to both sources (a hand-made project) reserves both baselines' keys.
+    let also = la.postgis.as_ref().and(la.gpkg.as_ref()).map(|g| g.versions.clone());
+    let loaded = |id: u64| versions.get(id).is_some() || also.as_ref().is_some_and(|v| v.get(id).is_some());
+    // Removing each matched key from `had` ensures a duplicate row that inherited an
+    // already-live loaded key (such as `-1` / `u64::MAX` via `saturating_add`) is also
+    // rekeyed while the original row keeps its key. This relies on original rows coming
+    // before newly added rows in table order (all feature insertion paths append at the
+    // end).
+    let reused: Vec<usize> = (0..la.dataset.features.len())
+        .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.remove(&f.id()) && loaded(f.id())))
+        .collect();
+    if reused.is_empty() {
+        return Ok(());
+    }
+    // Past the largest non-negative key (a negative key's bits sit above `i64::MAX`),
+    // staying below `i64::MAX` so batch allocators (`free_ids`) keep room when possible;
+    // when no key fits above them, pick unused positive keys above the layer's floor.
+    let floor = la.dataset.features.id_floor();
+    let max_signed = i64::MAX.unsigned_abs();
+    let mut next = la
+        .dataset
+        .features
+        .rows()
+        .map(|f| f.id())
+        .chain(versions.iter().map(|(k, _)| k))
+        .chain(also.iter().flat_map(|v| v.iter().map(|(k, _)| k)))
+        .filter(|&k| k.cast_signed() >= 0)
+        .max()
+        .unwrap_or(0)
+        .max(floor.min(max_signed));
+    let needed = reused.len();
+    let mut live: Option<std::collections::HashSet<u64>> = None;
+    let mut low = floor.saturating_add(1);
+    let mut archive_inserts: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+    if let Some(arch) = la.design.archive.as_deref() {
+        let start = archive_new_start(arch, prev_archive_len, prev_archive_last);
+        let added = arch.get(start..).unwrap_or_default();
+        let insert_count = added.iter().filter(|e| e.before.is_none()).count();
+        if insert_count > 0 {
+            archive_inserts.try_reserve(insert_count).map_err(|e| format!("could not reserve archive IDs: {e}"))?;
+            for (offset, entry) in added.iter().enumerate() {
+                if entry.before.is_none() {
+                    archive_inserts.entry(entry.id).or_default().push(start + offset);
                 }
             }
-            let scope = (map, la.instance_id(), la.replacement_revision());
-            for i in reused {
-                let fresh = if next < max_signed - 1 {
-                    next += 1;
-                    next
-                } else {
-                    let live = match &mut live {
-                        Some(set) => set,
-                        None => {
-                            let rows = &la.dataset.features;
-                            rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len().saturating_add(needed)));
-                            let mut set = std::collections::HashSet::new();
-                            set.try_reserve(rows.len().saturating_add(needed))
-                                .map_err(|e| format!("could not reserve source row IDs: {e}"))?;
-                            set.extend(rows.rows().map(|f| f.id()));
-                            live.insert(set)
-                        }
-                    };
-                    while low <= max_signed && (loaded(low) || live.contains(&low)) {
-                        low += 1;
-                    }
-                    if low > max_signed {
-                        return Err(format!("{}: no unused row ids are left", la.name));
-                    }
-                    let id = low;
-                    live.insert(id);
-                    low += 1;
-                    id
-                };
-                if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
-                    constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
-                    la.dataset.features.set_id(i, fresh);
-                    // Pop the newest matching insertion record so an earlier insert/delete of the
-                    // same key within the archive window stays untouched.
-                    if let Some(idx) = archive_inserts.get_mut(&old).and_then(Vec::pop)
-                        && let Some(entry) = la.design.archive.as_mut().and_then(|arch| arch.get_mut(idx))
-                    {
-                        entry.id = fresh;
-                        entry.after = la.dataset.features.row(i).map(rustgis_data::RowRef::to_feature);
-                    }
+        }
+    }
+    let scope = (map, la.instance_id(), la.replacement_revision());
+    for i in reused {
+        let fresh = if next < max_signed - 1 {
+            next += 1;
+            next
+        } else {
+            let live = match &mut live {
+                Some(set) => set,
+                None => {
+                    let rows = &la.dataset.features;
+                    rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len().saturating_add(needed)));
+                    let mut set = std::collections::HashSet::new();
+                    set.try_reserve(rows.len().saturating_add(needed)).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+                    set.extend(rows.rows().map(|f| f.id()));
+                    live.insert(set)
                 }
+            };
+            while low <= max_signed && (loaded(low) || live.contains(&low)) {
+                low += 1;
+            }
+            if low > max_signed {
+                return Err(format!("{}: no unused row ids are left", la.name));
+            }
+            let id = low;
+            live.insert(id);
+            low += 1;
+            id
+        };
+        if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
+            constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
+            la.dataset.features.set_id(i, fresh);
+            // Pop the newest matching insertion record so an earlier insert/delete of the
+            // same key within the archive window stays untouched.
+            if let Some(idx) = archive_inserts.get_mut(&old).and_then(Vec::pop)
+                && let Some(entry) = la.design.archive.as_mut().and_then(|arch| arch.get_mut(idx))
+            {
+                entry.id = fresh;
+                entry.after = la.dataset.features.row(i).map(rustgis_data::RowRef::to_feature);
             }
         }
     }
@@ -2076,7 +2094,7 @@ fn fresh_source_ids(
 
 /// Floor ceiling that leaves ample room below `i64::MAX` for both single inserts and batch paste
 /// (`free_ids`) without risking wrap into negative keys. Layers with any loaded key above this
-/// (near `i64::MAX`, or negative) reconcile per step via [`fresh_source_ids`] instead.
+/// (near `i64::MAX`, or negative) reconcile per step via [`reconcile_high_source_keys`] instead.
 const SOURCE_KEY_FLOOR_LIMIT: u64 = i64::MAX.unsigned_abs() / 2;
 
 fn layer_max_source_key(layer: &rustgis_map::Layer) -> Option<u64> {
@@ -2101,11 +2119,64 @@ fn keep_source_floors(project: &mut Project) {
     }
 }
 
-/// Whether any source-bound layer holds a loaded key above [`SOURCE_KEY_FLOOR_LIMIT`] (near
-/// `i64::MAX`, or negative) and therefore needs per-step [`fresh_source_ids`] reconciliation
-/// instead of a floor.
-fn has_high_source_keys(project: &Project) -> bool {
-    project.maps.iter().flat_map(|m| &m.layers).any(|l| layer_max_source_key(l).is_some_and(|k| k > SOURCE_KEY_FLOOR_LIMIT))
+/// Compact pre-step state for a single source-bound layer whose loaded keys exceed
+/// [`SOURCE_KEY_FLOOR_LIMIT`]. Holds only the row IDs, `Arc`-shared baseline pointer and archive
+/// tail marker, avoiding any `Project`, `Features` (which would force `Arc::make_mut` table
+/// copies) or full `Design::archive` clone.
+struct HighKeyBefore {
+    map: u64,
+    layer: u32,
+    versions: rustgis_map::source::Versions,
+    had: std::collections::HashSet<u64>,
+    archive_len: usize,
+    archive_last: Option<rustgis_map::design::ArchiveEntry>,
+}
+
+/// Captures compact pre-step state only for source-bound layers with loaded keys above
+/// [`SOURCE_KEY_FLOOR_LIMIT`] (near `i64::MAX`, or negative). Returns an empty `Vec` with zero
+/// allocations for ordinary layers.
+fn capture_high_source_keys(project: &Project) -> Result<Vec<HighKeyBefore>, String> {
+    let mut captured = Vec::new();
+    for map in &project.maps {
+        let map_id = map.instance_id();
+        for layer in &map.layers {
+            if !layer_max_source_key(layer).is_some_and(|k| k > SOURCE_KEY_FLOOR_LIMIT) {
+                continue;
+            }
+            let Some(versions) = layer.edit_versions().cloned() else { continue };
+            let rows = &layer.dataset.features;
+            rustgis_data::charge_edit_allocation(source_id_set_bytes(rows.len()));
+            let mut had = std::collections::HashSet::new();
+            had.try_reserve(rows.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+            had.extend(rows.rows().map(|f| f.id()));
+            let (archive_len, archive_last) = layer.design.archive.as_deref().map_or((0, None), |arch| (arch.len(), arch.last().cloned()));
+            captured.push(HighKeyBefore { map: map_id, layer: layer.id, versions, had, archive_len, archive_last });
+        }
+    }
+    Ok(captured)
+}
+
+/// Reconciles source IDs after a mutating script step for the high-key layers captured by
+/// [`capture_high_source_keys`]. Runs synchronously at step commit without a Cancel check and
+/// touches only those captured layers.
+fn reconcile_high_source_keys(
+    before: &mut Vec<HighKeyBefore>,
+    after: &mut Project,
+    constructions: &mut construction::Cache,
+) -> Result<(), String> {
+    for prev in before.drain(..) {
+        let Some(ma) = after.maps.iter_mut().find(|m| m.instance_id() == prev.map) else { continue };
+        let Some(la) = ma.layers.iter_mut().find(|l| l.id == prev.layer) else { continue };
+        if la.dataset.features.is_empty() {
+            continue;
+        }
+        let Some(versions) = la.edit_versions().cloned() else { continue };
+        if !prev.versions.shares(&versions) {
+            continue;
+        }
+        reconcile_layer_source_ids(prev.map, la, versions, prev.had, prev.archive_len, prev.archive_last.as_ref(), constructions)?;
+    }
+    Ok(())
 }
 
 /// A lock names each label by its feature's id, and [`rustgis_data::Dataset::push`] hands the
@@ -3867,18 +3938,24 @@ impl Session {
         if spec.mutates {
             keep_source_floors(&mut self.project);
         }
-        let step_before = (spec.mutates && has_high_source_keys(&self.project)).then(|| self.project.clone());
+        let mut high_before = if spec.mutates {
+            match capture_high_source_keys(&self.project) {
+                Ok(captured) => captured,
+                Err(error) => {
+                    self.request_only = outer;
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let restores = self.restores;
         let archive_restores = self.archive_restores;
         let run_checked = |s: &mut Session| {
             let res = run(s);
-            if res.is_ok()
-                && !s.request_only
-                && s.restores == restores
-                && s.archive_restores == archive_restores
-                && let Some(snap) = &step_before
+            if res.is_ok() && !s.request_only && s.restores == restores && s.archive_restores == archive_restores && !high_before.is_empty()
             {
-                fresh_source_ids(snap, &mut s.project, &[], &mut s.constructions, true)?;
+                reconcile_high_source_keys(&mut high_before, &mut s.project, &mut s.constructions)?;
             }
             res
         };
@@ -3997,7 +4074,7 @@ impl Session {
                 match edited_streamed(snap, &self.project, empty_streamed) {
                     Some(name) => Err(streamed_refusal(label, &name)),
                     None if self.request_only || self.archive_restores != start_archive_restores => res,
-                    None => fresh_source_ids(snap, &mut self.project, source_ids, &mut self.constructions, false).and(res),
+                    None => fresh_source_ids(snap, &mut self.project, source_ids, &mut self.constructions).and(res),
                 }
             }
             _ => res,
