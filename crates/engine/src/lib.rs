@@ -1980,7 +1980,9 @@ fn fresh_source_ids(
             }
             // Removing each matched key from `had` ensures a duplicate row that inherited an
             // already-live loaded key (such as `-1` / `u64::MAX` via `saturating_add`) is also
-            // rekeyed while the original row keeps its key.
+            // rekeyed while the original row keeps its key. This relies on original rows coming
+            // before newly added rows in table order (all feature insertion paths append at the
+            // end).
             let reused: Vec<usize> = (0..la.dataset.features.len())
                 .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.remove(&f.id()) && loaded(f.id())))
                 .collect();
@@ -2006,14 +2008,25 @@ fn fresh_source_ids(
             let needed = reused.len();
             let mut live: Option<std::collections::HashSet<u64>> = None;
             let mut low = floor.saturating_add(1);
-            let archive_new_start = la.design.archive.as_deref().map(|arch| {
+            let mut archive_inserts: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+            if let Some(arch) = la.design.archive.as_deref() {
                 let prev = lb.design.archive.as_deref().unwrap_or(&[]);
-                if arch.len() >= prev.len() && arch.get(..prev.len()) == Some(prev) {
+                let start = if arch.len() >= prev.len() && arch.get(..prev.len()) == Some(prev) {
                     prev.len()
                 } else {
                     prev.last().and_then(|last| arch.iter().rposition(|e| e == last).map(|pos| pos + 1)).unwrap_or(0)
+                };
+                let added = arch.get(start..).unwrap_or_default();
+                let insert_count = added.iter().filter(|e| e.before.is_none()).count();
+                if insert_count > 0 {
+                    archive_inserts.try_reserve(insert_count).map_err(|e| format!("could not reserve archive IDs: {e}"))?;
+                    for (offset, entry) in added.iter().enumerate() {
+                        if entry.before.is_none() {
+                            archive_inserts.entry(entry.id).or_default().push(start + offset);
+                        }
+                    }
                 }
-            });
+            }
             let scope = (map, la.instance_id(), la.replacement_revision());
             for i in reused {
                 let fresh = if next < max_signed - 1 {
@@ -2046,14 +2059,13 @@ fn fresh_source_ids(
                 if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
                     constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
                     la.dataset.features.set_id(i, fresh);
-                    if let (Some(start), Some(archive)) = (archive_new_start, &mut la.design.archive)
-                        && let Some(entry) =
-                            archive.get_mut(start..).and_then(|new| new.iter_mut().find(|e| e.id == old && e.before.is_none()))
+                    // Pop the newest matching insertion record so an earlier insert/delete of the
+                    // same key within the archive window stays untouched.
+                    if let Some(idx) = archive_inserts.get_mut(&old).and_then(Vec::pop)
+                        && let Some(entry) = la.design.archive.as_mut().and_then(|arch| arch.get_mut(idx))
                     {
                         entry.id = fresh;
-                        if let Some(after) = &mut entry.after {
-                            after.id = fresh;
-                        }
+                        entry.after = la.dataset.features.row(i).map(rustgis_data::RowRef::to_feature);
                     }
                 }
             }
@@ -3850,13 +3862,15 @@ impl Session {
         let outer = std::mem::take(&mut self.request_only);
         // Once the account holds an edit, nothing a step does changes it: no need to measure.
         let before = (!self.shared_steps.edited).then(|| self.restored());
+        // Raising `id_floor` monotonically before any savepoint is intentional: keeping the floor
+        // after a rolled-back step only raises the allocator lower bound and cannot cause collisions.
         if spec.mutates {
             keep_source_floors(&mut self.project);
         }
         let step_before = (spec.mutates && has_high_source_keys(&self.project)).then(|| self.project.clone());
         let restores = self.restores;
         let archive_restores = self.archive_restores;
-        let run = |s: &mut Session| {
+        let run_checked = |s: &mut Session| {
             let res = run(s);
             if res.is_ok()
                 && !s.request_only
@@ -3868,7 +3882,7 @@ impl Session {
             }
             res
         };
-        let step = |s: &mut Session| if spec.atomic { s.savepoint(spec.label, run) } else { run(s) };
+        let step = |s: &mut Session| if spec.atomic { s.savepoint(spec.label, run_checked) } else { run_checked(s) };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self)));
         let unchanged = std::mem::replace(&mut self.request_only, outer);
         let moved = before.is_some_and(|before| self.restored() != before);
