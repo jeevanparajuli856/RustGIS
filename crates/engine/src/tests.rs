@@ -41778,7 +41778,11 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     assert!(said.iter().any(|t| t.contains(&format!("{path}: broken")) && t.contains("bad geometry")), "{said:?}");
     assert!(said.iter().any(|t| t == &format!("{path}: 1 empty tables were left out")), "{said:?}");
     assert!(said.iter().any(|t| t.contains("added the first 64 of 66 tables")), "{said:?}");
-    assert!(said.iter().any(|t| t == &format!("{path}: 2 table(s) or view(s) not added: no geometry column")), "{said:?}");
+    let others = format!("{path}: 2 table(s) or view(s) not added: no geometry column");
+    assert!(
+        s.notices[notices..].iter().any(|n| n.text == others && n.loss() == Some(rustgis_data::loss::LossCode::DroppedTable)),
+        "{said:?}"
+    );
     assert!(!said.iter().any(|t| t.contains("blank")), "an empty table isn't named: {said:?}");
     // A file changed between converting its tables and adding them: refused, nothing added.
     let changed = ConvertedFile { stamp: Some([None, None]), total: 1, skipped: Vec::new(), non_spatial: 0, converted: Vec::new() };

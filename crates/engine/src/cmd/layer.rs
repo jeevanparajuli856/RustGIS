@@ -7854,24 +7854,20 @@ fn convert_file_tables(
     let (path, _) = database_names(db);
     let path = path.as_str();
     let err = |e: rustgis_data::DataError| e.with_context(path);
-    let tables = match wanted {
-        Some(l) => vec![duckdb::find_table_of(db, l).map_err(err)?],
-        None => duckdb::tables_of(db).map_err(err)?,
+    let stamp = duckdb_stamp(db);
+    let (tables, non_spatial) = match wanted {
+        Some(l) => (vec![duckdb::find_table_of(db, l).map_err(err)?], 0),
+        None => duckdb::tables_and_others(db).map_err(err)?,
     };
     if tables.is_empty() {
         return Err(format!("{path}: no tables with a geometry column"));
     }
-    let non_spatial = match db {
-        duckdb::Database::File(file) if wanted.is_none() => duckdb::non_spatial_count(file).map_err(err)?,
-        _ => 0,
-    };
     // Tables past the cap, said in the result as well as in a notice (as for a GeoPackage).
     let total = tables.len();
     let mut tables = tables;
     let skipped: Vec<String> =
         if total > duckdb::MAX_TABLES { tables.split_off(duckdb::MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
     let single = tables.len() == 1;
-    let stamp = duckdb_stamp(db);
     let mut converted = Vec::with_capacity(tables.len());
     for t in tables {
         rustgis_data::progress::check().map_err(err)?;
@@ -7930,7 +7926,13 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
         s.notify(format!("{path}: {empty} empty tables were left out"), false);
     }
     if non_spatial > 0 {
-        s.notify(format!("{path}: {non_spatial} table(s) or view(s) not added: no geometry column"), false);
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedTable,
+            NoticeText::format(
+                "{path}: {n} table(s) or view(s) not added: no geometry column",
+                [("path", path.to_string().into()), ("n", non_spatial.to_string().into())],
+            ),
+        );
     }
     if !skipped.is_empty() {
         s.notify(
