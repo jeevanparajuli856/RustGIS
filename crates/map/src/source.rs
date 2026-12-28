@@ -640,9 +640,10 @@ impl Versions {
         Arc::strong_count(&self.0) > 1
     }
 
-    /// The largest key that isn't negative (a negative key's bits are the largest).
-    pub fn highest_key(&self) -> Option<u64> {
-        self.0.range(..=i64::MAX.unsigned_abs()).next_back().map(|(k, _)| *k)
+    /// The largest key with a free one after it. A negative key's bits are the largest, so none is
+    /// free after `i64::MAX`.
+    pub fn highest_key_with_room(&self) -> Option<u64> {
+        self.0.range(..i64::MAX.unsigned_abs()).rev().map(|(k, _)| *k).find(|k| !self.0.contains_key(&(k + 1)))
     }
 
     /// The keys and rows, in key order.

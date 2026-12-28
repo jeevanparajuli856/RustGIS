@@ -2001,7 +2001,7 @@ fn fresh_source_ids(
 fn keep_source_keys(project: &mut Project) {
     for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let keys = [l.postgis.as_ref().map(|p| &p.versions), l.gpkg.as_ref().map(|g| &g.versions)];
-        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_key()).max() {
+        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_key_with_room()).max() {
             l.dataset.features.keep_ids_above(key);
         }
     }

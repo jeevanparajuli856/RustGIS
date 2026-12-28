@@ -40525,6 +40525,43 @@ fn a_script_gives_a_new_row_no_key_it_deleted() {
     }
 }
 
+/// The same for a PostGIS layer, whatever its largest key: no key is free after `i64::MAX`, whose
+/// next bits are `i64::MIN`'s.
+#[test]
+fn a_script_gives_a_new_postgis_row_no_key_it_deleted() {
+    use rustgis_map::source::{PostgisEdit, PostgisOrigin, RowVersion, row_hash};
+    let (min, max) = (i64::MIN.cast_unsigned(), i64::MAX.unsigned_abs());
+    for (keys, new) in [([1, 2], 3), ([1, max], 2), ([max - 1, max], 1), ([min, max], 1)] {
+        let mut s = world();
+        let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+        layer.dataset.features.truncate_rows(2);
+        for (row, key) in keys.into_iter().enumerate() {
+            layer.dataset.features.set_id(row, key);
+        }
+        layer.postgis = Some(PostgisEdit {
+            origin: PostgisOrigin {
+                database: "postgres:host=127.0.0.1 port=1 dbname=gis".into(),
+                table: "t".into(),
+                family: None,
+                crs: None,
+            },
+            key: "fid".into(),
+            srid: 4326,
+            writable: true,
+            condition: None,
+            limit: 0,
+            versions: layer.dataset.features.rows().map(|f| (f.id(), RowVersion { version: 1, hash: row_hash(f) })).collect(),
+        });
+        let script = "select.rows {\"layer\": \"Cities\", \"rows\": [0, 1]}\nedit.delete {\"layer\": \"Cities\"}\n\
+                      edit.addFeature {\"layer\": \"Cities\", \"geometry\": {\"type\": \"Point\", \"coordinates\": [9, 0]}}";
+        s.run("script.run", &json!({"script": script})).unwrap();
+        let layer = s.map().layer_by_name("Cities").unwrap();
+        assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [new], "{keys:?}");
+        let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+        assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 2), "{keys:?}");
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn geopackage_stale_project_insert_replay_is_refused() {
