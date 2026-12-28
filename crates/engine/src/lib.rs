@@ -1611,6 +1611,9 @@ pub struct Session {
     pub(crate) database_saves: Vec<String>,
     /// How many times a checkpoint was restored, for the recovery journal.
     restores: u64,
+    /// How many times `data.archiveRestore` ran, so per-step source-ID reconciliation leaves
+    /// archive-restored keys intact.
+    pub(crate) archive_restores: u64,
     /// Shared record of streamed layers left empty and editable-layer row IDs brought back by a
     /// checkpoint restore in the running command/script (#4884).
     restored_checkpoint: Option<std::sync::Arc<checkpoints::Restored>>,
@@ -1933,19 +1936,29 @@ pub(crate) fn source_id_set_bytes(rows: usize) -> usize {
 /// New features of a layer loaded for source editing never keep the key of a row it loaded (one
 /// deleted since, whose id an editing tool can hand out again): saved, they would be that row,
 /// changed. They take ids past every key instead. Layers whose rows were loaded or saved again by
-/// the command (their versions replaced) are left alone. Session-only constructions follow the
-/// final ID; a full destination cache shard rejects the command through the usual rollback.
+/// the command (their versions replaced) are left alone. Session-only constructions and newly
+/// appended insertion archive records follow the final ID; a full destination cache shard rejects
+/// the command through the usual rollback. Runs synchronously at transaction/step commit without a
+/// Cancel check (like checkpoint restore), copies no rows, and skips unchanged layers in O(1) (and
+/// within-floor layers in O(log n) when `only_high_keys` is set).
 fn fresh_source_ids(
     before: &Project,
     after: &mut Project,
     restored: &[(u64, u32, std::collections::HashSet<u64>)],
     constructions: &mut construction::Cache,
+    only_high_keys: bool,
 ) -> Result<(), String> {
     // Each map with its own earlier version, wherever it now is (`map.move`, #2802).
     for ma in after.maps.iter_mut() {
         let map = ma.instance_id();
         let Some(mb) = before.maps.iter().find(|mb| mb.instance_id() == map) else { continue };
         for la in ma.layers.iter_mut() {
+            if la.dataset.features.is_empty() {
+                continue;
+            }
+            if only_high_keys && !layer_max_source_key(la).is_some_and(|k| k > SOURCE_KEY_FLOOR_LIMIT) {
+                continue;
+            }
             let Some(versions) = la.edit_versions().cloned() else { continue };
             let Some(lb) = mb.layers.iter().find(|l| l.id == la.id) else { continue };
             let same_rows = lb.edit_versions().is_some_and(|b| b.shares(&versions));
@@ -1965,8 +1978,11 @@ fn fresh_source_ids(
                 had.try_reserve(ids.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
                 had.extend(ids.iter().copied());
             }
+            // Removing each matched key from `had` ensures a duplicate row that inherited an
+            // already-live loaded key (such as `-1` / `u64::MAX` via `saturating_add`) is also
+            // rekeyed while the original row keeps its key.
             let reused: Vec<usize> = (0..la.dataset.features.len())
-                .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.contains(&f.id()) && loaded(f.id())))
+                .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.remove(&f.id()) && loaded(f.id())))
                 .collect();
             if reused.is_empty() {
                 continue;
@@ -1990,6 +2006,14 @@ fn fresh_source_ids(
             let needed = reused.len();
             let mut live: Option<std::collections::HashSet<u64>> = None;
             let mut low = floor.saturating_add(1);
+            let archive_new_start = la.design.archive.as_deref().map(|arch| {
+                let prev = lb.design.archive.as_deref().unwrap_or(&[]);
+                if arch.len() >= prev.len() && arch.get(..prev.len()) == Some(prev) {
+                    prev.len()
+                } else {
+                    prev.last().and_then(|last| arch.iter().rposition(|e| e == last).map(|pos| pos + 1)).unwrap_or(0)
+                }
+            });
             let scope = (map, la.instance_id(), la.replacement_revision());
             for i in reused {
                 let fresh = if next < max_signed - 1 {
@@ -2022,6 +2046,15 @@ fn fresh_source_ids(
                 if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
                     constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
                     la.dataset.features.set_id(i, fresh);
+                    if let (Some(start), Some(archive)) = (archive_new_start, &mut la.design.archive)
+                        && let Some(entry) =
+                            archive.get_mut(start..).and_then(|new| new.iter_mut().find(|e| e.id == old && e.before.is_none()))
+                    {
+                        entry.id = fresh;
+                        if let Some(after) = &mut entry.after {
+                            after.id = fresh;
+                        }
+                    }
                 }
             }
         }
@@ -2034,25 +2067,33 @@ fn fresh_source_ids(
 /// (near `i64::MAX`, or negative) reconcile per step via [`fresh_source_ids`] instead.
 const SOURCE_KEY_FLOOR_LIMIT: u64 = i64::MAX.unsigned_abs() / 2;
 
+fn layer_max_source_key(layer: &rustgis_map::Layer) -> Option<u64> {
+    [layer.postgis.as_ref().map(|p| &p.versions), layer.gpkg.as_ref().map(|g| &g.versions)]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.highest_raw_key())
+        .max()
+}
+
 /// Keeps new features of source-bound layers above every loaded key when all loaded keys lie
-/// within [`SOURCE_KEY_FLOOR_LIMIT`]; returns `true` when any layer has a higher (near-`i64::MAX`
-/// or negative) loaded key and therefore needs per-step [`fresh_source_ids`] reconciliation.
-/// A script step needs this because [`fresh_source_ids`] at the script boundary sees only rows
-/// from before and after the whole script, where a key deleted by one step and reused by another
-/// looks kept.
-fn keep_source_keys(project: &mut Project) -> bool {
-    let mut needs_reconcile = false;
+/// within [`SOURCE_KEY_FLOOR_LIMIT`]. A script step needs this because [`fresh_source_ids`] at the
+/// script boundary sees only rows from before and after the whole script, where a key deleted by
+/// one step and reused by another looks kept.
+fn keep_source_floors(project: &mut Project) {
     for l in project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-        let keys = [l.postgis.as_ref().map(|p| &p.versions), l.gpkg.as_ref().map(|g| &g.versions)];
-        if let Some(key) = keys.into_iter().flatten().filter_map(|v| v.highest_raw_key()).max() {
-            if key <= SOURCE_KEY_FLOOR_LIMIT {
-                l.dataset.features.keep_ids_above(key);
-            } else {
-                needs_reconcile = true;
-            }
+        if let Some(key) = layer_max_source_key(l)
+            && key <= SOURCE_KEY_FLOOR_LIMIT
+        {
+            l.dataset.features.keep_ids_above(key);
         }
     }
-    needs_reconcile
+}
+
+/// Whether any source-bound layer holds a loaded key above [`SOURCE_KEY_FLOOR_LIMIT`] (near
+/// `i64::MAX`, or negative) and therefore needs per-step [`fresh_source_ids`] reconciliation
+/// instead of a floor.
+fn has_high_source_keys(project: &Project) -> bool {
+    project.maps.iter().flat_map(|m| &m.layers).any(|l| layer_max_source_key(l).is_some_and(|k| k > SOURCE_KEY_FLOOR_LIMIT))
 }
 
 /// A lock names each label by its feature's id, and [`rustgis_data::Dataset::push`] hands the
@@ -2411,6 +2452,7 @@ impl Session {
             user_steps: 0,
             database_saves: Vec::new(),
             restores: 0,
+            archive_restores: 0,
             restored_checkpoint: None,
             published_syncs: Vec::new(),
             actor: None,
@@ -3808,16 +3850,21 @@ impl Session {
         let outer = std::mem::take(&mut self.request_only);
         // Once the account holds an edit, nothing a step does changes it: no need to measure.
         let before = (!self.shared_steps.edited).then(|| self.restored());
-        let step_before = (spec.mutates && keep_source_keys(&mut self.project)).then(|| self.project.clone());
+        if spec.mutates {
+            keep_source_floors(&mut self.project);
+        }
+        let step_before = (spec.mutates && has_high_source_keys(&self.project)).then(|| self.project.clone());
         let restores = self.restores;
+        let archive_restores = self.archive_restores;
         let run = |s: &mut Session| {
             let res = run(s);
             if res.is_ok()
                 && !s.request_only
                 && s.restores == restores
+                && s.archive_restores == archive_restores
                 && let Some(snap) = &step_before
             {
-                fresh_source_ids(snap, &mut s.project, &[], &mut s.constructions)?;
+                fresh_source_ids(snap, &mut s.project, &[], &mut s.constructions, true)?;
             }
             res
         };
@@ -3864,6 +3911,7 @@ impl Session {
         let trust = (self.trusted_tasks.clone(), self.trusted_models.clone(), self.trusted_notebooks.clone());
         let state = self.state;
         let start_user_steps = self.user_steps;
+        let start_archive_restores = self.archive_restores;
         let saved_restored = self.restored_checkpoint.clone();
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
@@ -3934,8 +3982,8 @@ impl Session {
                 let source_ids = self.restored_checkpoint.as_deref().map_or(&[][..], |r| &r.source_ids);
                 match edited_streamed(snap, &self.project, empty_streamed) {
                     Some(name) => Err(streamed_refusal(label, &name)),
-                    None if self.request_only => res,
-                    None => fresh_source_ids(snap, &mut self.project, source_ids, &mut self.constructions).and(res),
+                    None if self.request_only || self.archive_restores != start_archive_restores => res,
+                    None => fresh_source_ids(snap, &mut self.project, source_ids, &mut self.constructions, false).and(res),
                 }
             }
             _ => res,

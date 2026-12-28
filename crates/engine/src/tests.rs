@@ -40608,6 +40608,48 @@ fn a_script_gives_a_new_postgis_row_no_key_it_deleted() {
     assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [1]);
     let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
     assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 1));
+
+    // A live `-1` (`u64::MAX`) key does not duplicate on add (both in a script and standalone).
+    let neg_one = (-1_i64).cast_unsigned();
+    for in_script in [true, false] {
+        let mut s = setup(&[neg_one]);
+        if in_script {
+            s.run("script.run", &json!({"script": add})).unwrap();
+        } else {
+            s.run("edit.addFeature", &json!({"layer": "Cities", "geometry": {"type": "Point", "coordinates": [9, 0]}})).unwrap();
+        }
+        let layer = s.map().layer_by_name("Cities").unwrap();
+        assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [neg_one, 1], "in_script={in_script}");
+        let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+        assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (1, 0, 0), "in_script={in_script}");
+    }
+
+    // Archive restore in a script preserves the original source ID of a high-key row.
+    let mut s = setup(&[max - 2]);
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().design.archive = Some(Vec::new());
+    let script = "select.rows {\"layer\": \"Cities\", \"rows\": [0]}\nedit.delete {\"layer\": \"Cities\"}\n\
+                  data.archiveRestore {\"layer\": \"Cities\", \"time\": 0}\n";
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let layer = s.map().layer_by_name("Cities").unwrap();
+    assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [max - 2]);
+    let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+    assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (0, 0, 0));
+
+    // Rekeying an archived insertion updates its archive record so `data.archiveRestore` removes it.
+    let mut s = setup(&[max - 3, max - 2]);
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().design.archive = Some(Vec::new());
+    let script = format!("select.rows {{\"layer\": \"Cities\", \"rows\": [1]}}\nedit.delete {{\"layer\": \"Cities\"}}\n{add}");
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let layer = s.map().layer_by_name("Cities").unwrap();
+    assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [max - 3, max - 1]);
+    let archive = layer.design.archive.as_ref().unwrap();
+    assert_eq!(archive.last().unwrap().id, max - 1);
+    assert_eq!(archive.last().unwrap().after.as_ref().unwrap().id, max - 1);
+    s.run("data.archiveRestore", &json!({"layer": "Cities", "time": 0})).unwrap();
+    let layer = s.map().layer_by_name("Cities").unwrap();
+    assert_eq!(layer.dataset.features.rows().map(|f| f.id()).collect::<Vec<_>>(), [max - 3, max - 2]);
+    let pending = layer.postgis.as_ref().unwrap().versions.changes(layer.dataset.features.rows());
+    assert_eq!((pending.inserts.len(), pending.updates.len(), pending.deletes.len()), (0, 0, 0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
